@@ -60,10 +60,13 @@ fun MonitorPage(
     onRefreshTelemetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeCount = remember(accounts) { accounts.count { it.status == AccountStatus.ACTIVE } }
-    val newCount = remember(accounts) { accounts.count { it.status == AccountStatus.NEW } }
-    val totalOpens = remember(accounts) { accounts.sumOf { it.openCount } }
-    val totalDurationSeconds = remember(accounts) { accounts.sumOf { it.totalSessionSeconds } }
+    // Counts here are workers only: the Boss is not a Muse worker
+    // and must not inflate account/open totals.
+    val workers = remember(accounts) { accounts.filter { !it.isBoss } }
+    val activeCount = remember(workers) { workers.count { it.status == AccountStatus.ACTIVE } }
+    val newCount = remember(workers) { workers.count { it.status == AccountStatus.NEW } }
+    val totalOpens = remember(workers) { workers.sumOf { it.openCount } }
+    val totalDurationSeconds = remember(workers) { workers.sumOf { it.totalSessionSeconds } }
 
     LazyColumn(
         modifier = modifier
@@ -89,14 +92,14 @@ fun MonitorPage(
 
         item(key = "meta_strip", contentType = "meta_strip") {
             MonitorMetaStrip(
-                accountsCount = accounts.size,
+                accountsCount = workers.size,
                 telemetry = telemetry
             )
         }
 
         item(key = "hero_summary", contentType = "hero_summary") {
             HeroSessionSummaryCard(
-                totalAccounts = accounts.size,
+                totalAccounts = workers.size,
                 activeCount = activeCount,
                 newCount = newCount,
                 totalOpens = totalOpens,
@@ -106,12 +109,12 @@ fun MonitorPage(
         }
 
         item(key = "agent_ops", contentType = "agent_ops") {
-            AccountOpsSummaryCard(accounts = accounts)
+            AccountOpsSummaryCard(accounts = workers)
         }
 
         item(key = "hero_activity", contentType = "hero_activity") {
             HeroActivityAndDistributionCard(
-                accounts = accounts,
+                accounts = workers,
                 dailyActivity = dailyActivity
             )
         }
@@ -124,7 +127,7 @@ fun MonitorPage(
         }
 
         item(key = "account_quotas", contentType = "account_quotas") {
-            AccountQuotaSummaryCard(accounts = accounts)
+            AccountQuotaSummaryCard(accounts = workers)
         }
     }
 }

@@ -38,6 +38,8 @@ class MuseWebViewManager {
     private val incomingMessageCallbacks = mutableMapOf<String, (String) -> Unit>()
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
+    // Tahap 1 — Boss: full Gemini reply text (not the 140-char preview).
+    private val bossReplyCallbacks = mutableMapOf<String, (String) -> Unit>()
 
     fun setAccountEventCallbacks(
         accountId: String,
@@ -45,13 +47,16 @@ class MuseWebViewManager {
         onSessionStatus: (vmState: String?, vmName: String?, expired: Boolean) -> Unit,
         onIncomingMessage: (String) -> Unit,
         onApprovalsUpdated: (Int) -> Unit,
-        onScheduledTasksUpdated: (List<String>) -> Unit
+        onScheduledTasksUpdated: (List<String>) -> Unit,
+        // Tahap 1 — Boss only; ignored for Muse workers.
+        onBossReplyFull: (String) -> Unit = {}
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
         incomingMessageCallbacks[accountId] = onIncomingMessage
         approvalsCallbacks[accountId] = onApprovalsUpdated
         scheduledTasksCallbacks[accountId] = onScheduledTasksUpdated
+        bossReplyCallbacks[accountId] = onBossReplyFull
     }
 
     fun triggerWebAction(accountId: String, testId: String): Boolean {
@@ -64,6 +69,128 @@ class MuseWebViewManager {
             )
         }
         return true
+    }
+
+    // ------------------------------------------------------------------
+    // Tahap 1 — sendPrompt (Boss Gemini + Muse workers)
+    //
+    // All selectors below are UNVERIFIED-LIVE: they were picked from
+    // public web-automation sources (see build note) and have NOT been
+    // checked against the live sites on a phone. Google/Meta change
+    // their DOM often; if a selector stops matching, the JS returns
+    // 'NO_INPUT' and the caller must report it instead of guessing.
+    // Enter is the fallback for both sites.
+    // ------------------------------------------------------------------
+
+    /**
+     * Type [text] into the chat composer of the warm WebView for
+     * [profileId] and send it. [isBoss] selects the Gemini selectors,
+     * otherwise the Muse selectors. Result is delivered to [onResult]
+     * as 'SENT', 'SENT_ENTER_FALLBACK', 'NO_INPUT' or 'NO_WEBVIEW'.
+     */
+    fun sendPrompt(
+        profileId: String,
+        text: String,
+        isBoss: Boolean,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("NO_WEBVIEW")
+            return
+        }
+        val promptJson = JSONObject.quote(text)
+        val js = if (isBoss) GEMINI_SEND_JS.replace("__PROMPT_JSON__", promptJson)
+        else MUSE_SEND_JS.replace("__PROMPT_JSON__", promptJson)
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                onResult(decodeJsString(raw))
+            }
+        }
+    }
+
+    /**
+     * Read the latest assistant reply text from the warm WebView.
+     * Returns "" when there is no reply yet / no warm WebView.
+     */
+    fun readLastReplyText(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("")
+            return
+        }
+        val js = if (isBoss) GEMINI_LAST_REPLY_JS else MUSE_LAST_REPLY_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                onResult(decodeJsString(raw))
+            }
+        }
+    }
+
+    /**
+     * True while the site shows a stop/cancel button (i.e. it is still
+     * generating). The courier also requires the reply text to be
+     * stable across two polls before treating it as finished.
+     */
+    fun isGenerating(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (Boolean) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            // Unknown, not "finished": the caller must NOT treat a
+            // missing/evicted WebView as a settled reply.
+            onResult(true)
+            return
+        }
+        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MUSE_IS_GENERATING_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                // QC round 2 item 22: only an explicit "false"
+                // means "not generating". A null callback (page
+                // not ready, JS error) or any other value is
+                // unknown, and unknown must be treated as
+                // generating — otherwise the wait loop would take
+                // a half-written reply as finished.
+                onResult(raw?.trim() != "false")
+            }
+        }
+    }
+
+    /**
+     * True when the chat composer exists in the warm WebView, i.e. the
+     * page has loaded far enough to accept a prompt. Used by the
+     * courier's ready-wait instead of a fixed delay.
+     */
+    fun isComposerReady(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (Boolean) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult(false)
+            return
+        }
+        val js = if (isBoss) GEMINI_COMPOSER_READY_JS else MUSE_COMPOSER_READY_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                onResult(raw?.trim() == "true")
+            }
+        }
+    }
+
+    /** evaluateJavascript returns a JSON-encoded string; unwrap it. */
+    private fun decodeJsString(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null") return ""
+        return runCatching {
+            org.json.JSONTokener(raw).nextValue().toString()
+        }.getOrDefault(raw.trim().trim('"'))
     }
 
     val isMultiProfileSupported: Boolean
@@ -189,7 +316,11 @@ class MuseWebViewManager {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (view != null && url?.contains("muse.ai", ignoreCase = true) == true) {
+                    if (view == null || url.isNullOrBlank()) return
+                    // Tahap 1 — Boss: Gemini observer only on gemini.google.com.
+                    if (account.isBoss && url.contains("gemini.google.com", ignoreCase = true)) {
+                        view.evaluateJavascript(GEMINI_OBSERVER_JS, null)
+                    } else if (!account.isBoss && url.contains("muse.ai", ignoreCase = true)) {
                         view.evaluateJavascript(USAGE_OBSERVER_JS, null)
                     }
                 }
@@ -359,6 +490,12 @@ class MuseWebViewManager {
         usageCallbacks.remove(profileId)
         syncFailedCallbacks.remove(profileId)
         rendererGoneCallbacks.remove(profileId)
+        identityCallbacks.remove(profileId)
+        sessionStatusCallbacks.remove(profileId)
+        incomingMessageCallbacks.remove(profileId)
+        approvalsCallbacks.remove(profileId)
+        scheduledTasksCallbacks.remove(profileId)
+        bossReplyCallbacks.remove(profileId)
         val webView = cachedWebViews.remove(profileId) ?: return
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
@@ -472,6 +609,14 @@ class MuseWebViewManager {
             postToWebView { incomingMessageCallbacks[accountId]?.invoke(clean) }
         }
 
+        /** Tahap 1 — Boss: full Gemini reply text, called by GEMINI_OBSERVER_JS. */
+        @JavascriptInterface
+        fun onBossReplyFull(fullText: String) {
+            val clean = fullText.trim()
+            if (clean.isEmpty()) return
+            postToWebView { bossReplyCallbacks[accountId]?.invoke(clean) }
+        }
+
         @JavascriptInterface
         fun onApprovalsUpdated(count: Int) {
             postToWebView { approvalsCallbacks[accountId]?.invoke(count.coerceAtLeast(0)) }
@@ -503,6 +648,200 @@ class MuseWebViewManager {
 
     companion object {
         private const val MAX_WARM_WEBVIEWS = 3
+
+        // --------------------------------------------------------------
+        // Tahap 1 — sendPrompt / read-reply selectors.
+        // UNVERIFIED-LIVE (see build note): picked from public
+        // web-automation sources, NOT checked on a live phone.
+        //
+        // Muse (muse.ai) — sources: AgentStudio connectors doc
+        // (textarea[aria-label="Message"], button[aria-label="Send"]),
+        // Muse-Chat-MCP + hackmit (composer [data-hatch-composer-root]
+        // textarea, fallback [data-lexical-editor="true"], send = Enter).
+        // Muse observer already in this app reads assistant messages via
+        // [aria-label*="Assistant message"] / [data-testid*="assistant-message"].
+        //
+        // Gemini (gemini.google.com) — sources: gemini-worker skill +
+        // ai-roundtable / llm-god selector tables (input
+        // [aria-label="Enter a prompt for Gemini"], [contenteditable]
+        // [role="textbox"], div.ql-editor; send button[aria-label=
+        // "Send message"]; replies model-response / .model-response-text
+        // / message-content).
+        // --------------------------------------------------------------
+
+        private val MUSE_SEND_JS = """
+            (function(){
+              var root=document.querySelector('[data-hatch-composer-root]');
+              var ed=root?root.querySelector('textarea'):null;
+              if(!ed) ed=document.querySelector('textarea[aria-label="Message"]');
+              if(!ed) ed=document.querySelector('[data-lexical-editor="true"]');
+              if(!ed) ed=document.querySelector('textarea');
+              if(!ed) return 'NO_INPUT';
+              ed.focus();
+              // UNVERIFIED-LIVE: if the composer is a Lexical
+              // contenteditable div (NOT a textarea), the textarea
+              // value setter does nothing — insert via execCommand
+              // and fail loudly (NO_INPUT) if insertion fails.
+              var isLexical = ed.getAttribute && ed.getAttribute('data-lexical-editor') === 'true';
+              if (isLexical || ed.isContentEditable) {
+                var ok=false;
+                try { ok=document.execCommand('insertText', false, __PROMPT_JSON__); } catch(e) { ok=false; }
+                if(!ok) return 'NO_INPUT';
+                ed.dispatchEvent(new Event('input',{bubbles:true}));
+                ed.dispatchEvent(new Event('change',{bubbles:true}));
+              } else {
+                try{
+                  var setter=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set;
+                  setter.call(ed,__PROMPT_JSON__);
+                }catch(e){ ed.value=__PROMPT_JSON__; }
+                ed.dispatchEvent(new Event('input',{bubbles:true}));
+                ed.dispatchEvent(new Event('change',{bubbles:true}));
+              }
+              var btn=document.querySelector('button[aria-label="Send"]');
+              if(btn && !btn.disabled){ btn.click(); return 'SENT'; }
+              // UNVERIFIED-LIVE: muse.ai has no stable send button in the
+              // sources above; Enter is the documented submit key.
+              ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
+              ed.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
+              return 'SENT_ENTER_FALLBACK';
+            })()
+        """.trimIndent()
+
+        private val GEMINI_SEND_JS = """
+            (function(){
+              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
+                ||document.querySelector('[contenteditable="true"][role="textbox"]')
+                ||document.querySelector('div.ql-editor[contenteditable="true"]')
+                ||document.querySelector('div.ql-editor');
+              if(!ed) return 'NO_INPUT';
+              ed.focus();
+              var inserted=false;
+              try{ inserted=document.execCommand('insertText',false,__PROMPT_JSON__); }
+              catch(e){ inserted=false; }
+              if(!inserted){
+                // execCommand failed (or returned false): do NOT claim
+                // the text was sent. Report it so the caller can retry
+                // or report undelivered instead of waiting 180s.
+                return 'NO_INPUT';
+              }
+              ed.dispatchEvent(new Event('input',{bubbles:true}));
+              var btn=document.querySelector('button[aria-label="Send message"]')
+                ||document.querySelector('button[aria-label*="Send"]');
+              if(btn && !btn.disabled){ btn.click(); return 'SENT'; }
+              ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
+              return 'SENT_ENTER_FALLBACK';
+            })()
+        """.trimIndent()
+
+        private val MUSE_LAST_REPLY_JS = """
+            (function(){
+              var nodes=document.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i], [data-message-item][data-message-role="assistant"]');
+              if(!nodes.length) return '';
+              var last=nodes[nodes.length-1];
+              return last.innerText ? last.innerText.trim() : '';
+            })()
+        """.trimIndent()
+
+        private val GEMINI_LAST_REPLY_JS = """
+            (function(){
+              var nodes=document.querySelectorAll('model-response, .model-response-text, message-content');
+              if(!nodes.length) return '';
+              var last=nodes[nodes.length-1];
+              return last.innerText ? last.innerText.trim() : '';
+            })()
+        """.trimIndent()
+
+        private val MUSE_IS_GENERATING_JS =
+            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], [data-testid=\"hatch-composer-stop-button\"]');})()"
+
+        // UNVERIFIED-LIVE: same composer selectors as the send JS.
+        private val MUSE_COMPOSER_READY_JS =
+            "(function(){var r=document.querySelector('[data-hatch-composer-root]');if(r&&r.querySelector('textarea'))return true;return !!document.querySelector('textarea[aria-label=\"Message\"], [data-lexical-editor=\"true\"], textarea');})()"
+
+        private val GEMINI_COMPOSER_READY_JS =
+            "(function(){return !!document.querySelector('[aria-label=\"Enter a prompt for Gemini\"], [contenteditable=\"true\"][role=\"textbox\"], div.ql-editor[contenteditable=\"true\"], div.ql-editor');})()"
+
+        // UNVERIFIED-LIVE: Gemini stop-button aria-label not confirmed
+        // from a live page; the courier also requires the reply text to
+        // be stable across two polls, so a missed stop button alone
+        // cannot mark a half-written reply as finished.
+        private val GEMINI_IS_GENERATING_JS =
+            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i]');})()"
+
+        /**
+         * Tahap 1 — Gemini reply observer. Mirrors the Muse extended
+         * observer pattern in USAGE_OBSERVER_JS, but only reads the
+         * latest model response and reports its FULL text (not a
+         * 140-char preview) to MuseContainerBridge.onBossReplyFull.
+         * It fires at most once per text change, debounced 1.5s.
+         *
+         * It does NOT baseline away a reply that finishes quickly:
+         * the 2.5s settle only delays the first emit, it never sets
+         * the "last seen" text, so a reply that finished within
+         * 2.5s is still emitted (once) when the page settles, and a
+         * pre-existing TUGAS reply is emitted when the Boss WebView
+         * opens. The last-text guard prevents re-emitting the same
+         * reply repeatedly. It never sends anything and never
+         * forwards casual chat.
+         */
+        private val GEMINI_OBSERVER_JS = """
+            (function() {
+              if (!location.hostname || location.hostname.indexOf('gemini.google.com') === -1) return;
+              if (window.__geminiBossObserverInstalled) return;
+              window.__geminiBossObserverInstalled = true;
+              window.__geminiBossLastText = '';
+              window.__geminiBossSettled = false;
+              var timer = null;
+              function lastReplyText() {
+                try {
+                  var nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
+                  if (!nodes.length) return '';
+                  var last = nodes[nodes.length - 1];
+                  return last && last.innerText ? last.innerText.trim() : '';
+                } catch (e) { return ''; }
+              }
+              function maybeEmit() {
+                if (!window.__geminiBossSettled) return;
+                var text = lastReplyText();
+                if (!text || text === window.__geminiBossLastText) return;
+                window.__geminiBossLastText = text;
+                if (window.MuseContainerBridge && window.MuseContainerBridge.onBossReplyFull) {
+                  window.MuseContainerBridge.onBossReplyFull(text);
+                }
+              }
+              function attachObserver() {
+                if (!document.body) return;
+                // Re-attach if the page replaced document.body (SPA
+                // navigation): the old observer watches a detached node.
+                if (window.__geminiBossObserverTarget === document.body && window.__geminiBossObserver) return;
+                if (window.__geminiBossObserver) { try { window.__geminiBossObserver.disconnect(); } catch (e) {} }
+                var observer = new MutationObserver(function() {
+                  if (timer) clearTimeout(timer);
+                  timer = setTimeout(maybeEmit, 1500);
+                });
+                observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+                window.__geminiBossObserver = observer;
+                window.__geminiBossObserverTarget = document.body;
+              }
+              setTimeout(function() {
+                window.__geminiBossSettled = true;
+                // Emit the pre-existing reply (e.g. a TUGAS reply
+                // written before this WebView opened) once, instead
+                // of baselining it away.
+                maybeEmit();
+              }, 2500);
+              attachObserver();
+              // QC round 2 N3: the 2s interval must ONLY re-attach
+              // the observer (e.g. after the SPA replaced
+              // document.body). It must NOT call maybeEmit(): a
+              // mid-stream reply would be emitted as a finished
+              // reply. Emitting happens only via the debounced
+              // MutationObserver path (1.5s of quiet) and the 2.5s
+              // settle emit above.
+              setInterval(function() { attachObserver(); }, 2000);
+            })();
+        """.trimIndent()
+
         private val USAGE_OBSERVER_JS = """
             (function() {
               if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return;

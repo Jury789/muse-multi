@@ -17,6 +17,12 @@ import java.util.UUID
 class AccountRepository(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // QC round 2 item 13: set when the last load found a corrupt
+    // main JSON and no backup could restore it. While set,
+    // saveAccounts() refuses to overwrite the main file, so a
+    // Boss-only in-memory list can never wipe the workers.
+    private var corruptAccountsUnrestored = false
+
     fun loadAccounts(): List<MuseAccount> {
         if (!prefs.contains(KEY_ACCOUNTS)) {
             val initial = listOf(
@@ -28,11 +34,46 @@ class AccountRepository(context: Context) {
                     lastOpenedText = "Belum dibuka"
                 )
             )
-            saveAccounts(initial)
-            return initial
+            val withBoss = ensureBossAccount(initial)
+            saveAccounts(withBoss)
+            return withBoss
         }
 
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
+        val loaded = parseAccountsJson(raw)
+        if (loaded == null) {
+            // Corrupt saved JSON must NOT wipe the workers: a failed
+            // parse used to produce an empty list, and
+            // ensureBossAccount then saved only the Boss over the
+            // (corrupt) file. Keep the corrupt raw aside for manual
+            // recovery, try restoring the last-good backup, and do
+            // NOT save until a valid load succeeds.
+            prefs.edit().putString(KEY_ACCOUNTS_CORRUPT, raw).apply()
+            val restored = restoreAccountsFromBackup()
+            if (restored != null) {
+                // Backup held the last good list: write it back to
+                // main so the next load is clean, and return it.
+                val withBoss = ensureBossAccount(restored)
+                corruptAccountsUnrestored = false
+                saveAccounts(withBoss)
+                return withBoss
+            }
+            corruptAccountsUnrestored = true
+            return ensureBossAccount(emptyList())
+        }
+        // Tahap 1 — Boss: older saves (before the Boss slot) gain the
+        // single Gemini Boss account on first load after the update.
+        val withBoss = ensureBossAccount(loaded)
+        if (withBoss.size != loaded.size) saveAccounts(withBoss)
+        return withBoss
+    }
+
+    /**
+     * Parse the accounts JSON. Returns null when the JSON is
+     * corrupt (unparseable) — the caller must NOT treat that as
+     * an empty account list. Returns an empty list for "[]".
+     */
+    private fun parseAccountsJson(raw: String): List<MuseAccount>? {
         return runCatching {
             val array = JSONArray(raw)
             buildList(array.length()) {
@@ -66,6 +107,10 @@ class AccountRepository(context: Context) {
                                     }
                                 }
                             } ?: emptyList(),
+                            // Tahap 1 — Boss: also recover from the Boss id
+                            // for saves written before isBoss was persisted.
+                            isBoss = obj.optBoolean("isBoss", false) ||
+                                obj.getString("id") == MuseAccount.BOSS_PROFILE_ID,
                             usageQuota = obj.optJSONObject("usageQuota")?.let { q ->
                                 MuseUsageQuota(
                                     planName = q.optString("planName", ""),
@@ -90,10 +135,53 @@ class AccountRepository(context: Context) {
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
+    }
+
+    /**
+     * QC round 2 item 13: restore the last-good accounts list from
+     * the backup (written by saveAccounts() before every overwrite
+     * of the main file). Returns null when there is no backup or
+     * the backup itself is corrupt. Called by loadAccounts() when
+     * the main JSON is corrupt, BEFORE any save overwrites it.
+     */
+    fun restoreAccountsFromBackup(): List<MuseAccount>? {
+        val backupRaw = prefs.getString(KEY_ACCOUNTS_BACKUP, null) ?: return null
+        return parseAccountsJson(backupRaw)
+    }
+
+    /**
+     * Tahap 1 — Boss: exactly one Boss slot, first in the list, Gemini
+     * only. Never duplicated, never a worker. Its isolated WebView
+     * profile (cookies) is keyed by BOSS_PROFILE_ID, like a worker.
+     */
+    fun ensureBossAccount(accounts: List<MuseAccount>): List<MuseAccount> {
+        if (accounts.any { it.id == MuseAccount.BOSS_PROFILE_ID }) return accounts
+        val boss = MuseAccount(
+            id = MuseAccount.BOSS_PROFILE_ID,
+            label = "Bos — Gemini",
+            status = AccountStatus.NEW,
+            accentId = AccentPreset.YELLOW.id,
+            lastOpenedText = "Belum dibuka",
+            targetUrl = MuseAccount.GEMINI_BASE_URL,
+            isBoss = true
+        )
+        return listOf(boss) + accounts
     }
 
     fun saveAccounts(accounts: List<MuseAccount>) {
+        // QC round 2 item 13: if the last load was corrupt and no
+        // backup could restore it, refuse to overwrite the main
+        // file — the in-memory list may be Boss-only, and saving
+        // it would wipe the workers for good.
+        if (corruptAccountsUnrestored) return
+        // Keep the last-good main JSON as the backup, so a later
+        // corrupt load can restore it via restoreAccountsFromBackup().
+        // Only a main file that parses cleanly is copied.
+        val currentRaw = prefs.getString(KEY_ACCOUNTS, null)
+        if (currentRaw != null && parseAccountsJson(currentRaw) != null) {
+            prefs.edit().putString(KEY_ACCOUNTS_BACKUP, currentRaw).apply()
+        }
         val array = JSONArray()
         accounts.forEach { account ->
             array.put(
@@ -104,6 +192,7 @@ class AccountRepository(context: Context) {
                     put("accentId", account.accentId)
                     put("lastOpenedText", account.lastOpenedText)
                     put("targetUrl", account.targetUrl)
+                    put("isBoss", account.isBoss)
                     put("openCount", account.openCount)
                     put("totalSessionSeconds", account.totalSessionSeconds)
                     put("lastOpenedEpochMs", account.lastOpenedEpochMs)
@@ -229,6 +318,12 @@ class AccountRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "muse_multi_accounts"
         private const val KEY_ACCOUNTS = "accounts_json"
+        // Last-good copy of the main file (written by saveAccounts()
+        // before every overwrite). Restored by
+        // restoreAccountsFromBackup() when the main file is corrupt.
+        private const val KEY_ACCOUNTS_BACKUP = "accounts_json_backup_corrupt"
+        // Corrupt main file, kept aside for manual recovery.
+        private const val KEY_ACCOUNTS_CORRUPT = "accounts_json_corrupt"
         private const val KEY_DAILY_OPENS = "daily_opens_json"
     }
 }

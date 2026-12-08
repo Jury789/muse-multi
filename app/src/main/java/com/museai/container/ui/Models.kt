@@ -68,7 +68,16 @@ data class MuseAccount(
     val sessionExpired: Boolean = false,
     val unreadCount: Int = 0,
     val pendingApprovalsCount: Int = 0,
-    val scheduledTasks: List<String> = emptyList()
+    val scheduledTasks: List<String> = emptyList(),
+    /**
+     * Tahap 1 — Boss (Gemini). True only for the single Boss slot
+     * (id = BOSS_PROFILE_ID, targetUrl = GEMINI_BASE_URL).
+     * A Boss account is a normal MuseAccount for storage/UI purposes,
+     * but its WebView loads gemini.google.com and uses the Gemini
+     * observer / sendPrompt instead of the Muse ones. Workers keep
+     * isBoss = false and are unchanged.
+     */
+    val isBoss: Boolean = false
 ) {
     val accentColor: Color
         get() = AccentPreset.fromId(accentId).color
@@ -77,13 +86,29 @@ data class MuseAccount(
         get() = label
             .trim()
             .split(" ")
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && it.first().isLetter() }
             .take(2)
             .joinToString("") { it.first().uppercase() }
             .ifEmpty { "M" }
 
     companion object {
         const val MUSE_BASE_URL = "https://muse.ai"
+
+        // Tahap 1 — Boss (Gemini only; Claude/ChatGPT deferred: each site
+        // has its own input/send-button layout, learn one first).
+        const val GEMINI_BASE_URL = "https://gemini.google.com/app"
+        const val BOSS_PROFILE_ID = "boss_gemini"
+
+        /**
+         * Boss preset instruction. Shown / sent to Gemini at the first
+         * Boss session so Gemini acts as manager, not worker: it must
+         * divide tasks instead of answering directly, and answer only
+         * in the TUGAS format the courier parses.
+         */
+        const val BOSS_PRESET_INSTRUCTION =
+            "Kamu bos. Jangan kerjakan sendiri. Bagi tugas ke Muse 1 dan Muse 2, " +
+                "jawab hanya dengan format TUGAS. " +
+                "Contoh: TUGAS: [isi tugas] | UNTUK: [Muse 1 / Muse 2]"
     }
 }
 

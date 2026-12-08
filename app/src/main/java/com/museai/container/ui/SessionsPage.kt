@@ -55,8 +55,11 @@ fun SessionsPage(
     val warmAccounts = remember(accounts, warmAccountIds) {
         accounts.filter { it.id in warmAccountIds }
     }
-    val cookieAccounts = remember(accounts, cookieAccountIds) {
-        accounts.filter { it.id in cookieAccountIds }
+    // Cookie count is workers only (Boss excluded from worker counts);
+    // the warm list above still shows the Boss tab, which is a real WebView.
+    val workers = remember(accounts) { accounts.filter { !it.isBoss } }
+    val cookieAccounts = remember(workers, cookieAccountIds) {
+        workers.filter { it.id in cookieAccountIds }
     }
 
     LazyColumn(
@@ -295,7 +298,7 @@ fun SessionsPage(
                     color = MuseColors.TealBg
                 ) {
                     Text(
-                        text = "${cookieAccounts.size}/${accounts.size} profil",
+                        text = "${cookieAccounts.size}/${workers.size} profil",
                         style = MaterialTheme.typography.labelMedium,
                         color = MuseColors.TealInk,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

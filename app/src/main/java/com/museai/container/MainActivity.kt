@@ -34,10 +34,17 @@ import com.museai.container.ui.MuseAccount
 import com.museai.container.ui.MuseUsageQuota
 import com.museai.container.ui.MuseVaultTheme
 import com.museai.container.ui.WebViewWorkspaceScreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.currentCoroutineContext
+import kotlin.coroutines.resume
 
 class MainActivity : ComponentActivity() {
     private lateinit var accountRepository: AccountRepository
@@ -73,6 +80,24 @@ class MainActivity : ComponentActivity() {
     private var warmAccountIds by mutableStateOf<Set<String>>(emptySet())
     private var webViewRenderEpoch by mutableIntStateOf(0)
     private var sessionStartElapsedMs: Long = 0L
+
+    // Tahap 1+2 — Boss (Gemini) + courier. The courier is a guided
+    // foreground run, not a background service: the container pauses
+    // WebViews that are not on screen, and only MAX_WARM_WEBVIEWS = 3
+    // stay warm (Boss + 2 workers fits exactly). Each worker is opened
+    // in the foreground in turn, so Ambri watches it work and can
+    // intervene; the run then returns to the Boss and sends the summary.
+    private var bossLastReplyText by mutableStateOf("")
+    private var bossPendingTasks by mutableStateOf<List<CourierTask>>(emptyList())
+    // Tasks already run in a completed (summary-sent) courier run.
+    // A new Gemini reply repeating one of these is NOT re-run unless
+    // Ambri explicitly taps "Jalankan ulang semua".
+    private var bossCompletedTasks by mutableStateOf<List<CourierTask>>(emptyList())
+    private var courierJob: Job? = null
+    private var courierRunning by mutableStateOf(false)
+    private var bossInstructionSent = false
+    private var bossInstructionInFlight = false
+    private var isAppForeground = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -117,6 +142,10 @@ class MainActivity : ComponentActivity() {
                 if (activeAccount == null) {
                     AccountSwitcherScreen(
                         accounts = accounts,
+                        bossAccount = accounts.firstOrNull { it.isBoss },
+                        bossPendingTaskCount = bossPendingTasks.size,
+                        bossCompletedTaskCount = bossCompletedTasks.size,
+                        courierRunning = courierRunning,
                         selectedHomeTab = selectedHomeTab,
                         selectedFilter = selectedFilter,
                         telemetry = telemetry,
@@ -127,6 +156,9 @@ class MainActivity : ComponentActivity() {
                         onFilterSelected = { selectedFilter = it },
                         onRefreshTelemetry = { refreshTelemetry(probeNetwork = true, checkCookies = true) },
                         onOpenAccount = { target -> openAccount(target) },
+                        onRunBossCourier = { startBossCourierRun(rerunCompleted = false) },
+                        onRunBossCourierRerun = { startBossCourierRun(rerunCompleted = true) },
+                        onSendBossInstruction = { sendBossInstruction(manual = true) },
                         onAddAccountClick = { showAddSheet = true },
                         onRenameAccount = { target, newLabel -> renameAccount(target, newLabel) },
                         onResetSession = { target -> resetAccountSession(target) },
@@ -178,6 +210,39 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onScheduledTasksUpdated = { tasks ->
                                     updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
+                                },
+                                onBossReplyFull = { fullText ->
+                                    // Tahap 2 — Boss only. Accumulate the
+                                    // TUGAS lines in the reply; never
+                                    // replace the pending list (a casual
+                                    // reply parses to zero tasks and must
+                                    // not wipe tasks already waiting), and
+                                    // never re-queue a task that already
+                                    // ran in a completed run.
+                                    if (account.isBoss) {
+                                        if (fullText != bossLastReplyText) {
+                                            bossLastReplyText = fullText
+                                            val parsed = BossCourier.parseTasks(fullText)
+                                            val existingKeys = bossPendingTasks
+                                                .map { BossCourier.taskKey(it) }.toSet()
+                                            val completedKeys = bossCompletedTasks
+                                                .map { BossCourier.taskKey(it) }.toSet()
+                                            // QC round 2 N6: dedupe
+                                            // WITHIN the parsed list
+                                            // too — two identical
+                                            // TUGAS lines in one reply
+                                            // used to both queue.
+                                            val fresh = parsed
+                                                .distinctBy { BossCourier.taskKey(it) }
+                                                .filter {
+                                                    BossCourier.taskKey(it) !in existingKeys &&
+                                                        BossCourier.taskKey(it) !in completedKeys
+                                                }
+                                            if (fresh.isNotEmpty()) {
+                                                bossPendingTasks = bossPendingTasks + fresh
+                                            }
+                                        }
+                                    }
                                 }
                             )
                             webViewManager.getOrCreateWebView(
@@ -208,7 +273,17 @@ class MainActivity : ComponentActivity() {
                         onBackToAccounts = { returnToHome() },
                         onSwitchAccount = { nextAccount -> openAccount(nextAccount) },
                         onSyncUsage = { webView ->
-                            webViewManager.scanUsageNow(webView)
+                            // Tahap 1 — Boss: quota sync is a muse.ai
+                            // feature; Gemini has no equivalent here.
+                            if (activeAccount.isBoss) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Kuota Gemini tidak disinkron di sini.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                webViewManager.scanUsageNow(webView)
+                            }
                         },
                         onWebAction = { testId ->
                             webViewManager.triggerWebAction(activeAccount.id, testId)
@@ -221,6 +296,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isAppForeground = true
         val currentId = activeAccountId
         if (currentId != null) {
             if (sessionStartElapsedMs == 0L) {
@@ -233,6 +309,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        isAppForeground = false
+        // Courier guard: a courier run is a guided foreground run.
+        // If the app goes to the background, stop it instead of
+        // burning up to 180s per worker on paused WebViews. The
+        // run's finally block keeps the pending tasks and reports
+        // the run as paused/interrupted.
+        if (courierRunning) courierJob?.cancel()
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
         webViewManager.pauseAllWebViews()
@@ -343,7 +426,12 @@ class MainActivity : ComponentActivity() {
         accountRepository.saveAccounts(updated)
     }
 
-    private fun openAccount(account: MuseAccount) {
+    /**
+     * Open [account] in the foreground. [silent] is for courier-driven
+     * opens: they must NOT inflate openCount / daily opens (those
+     * count Ambri's own opens, not the courier moving between chats).
+     */
+    private fun openAccount(account: MuseAccount, silent: Boolean = false) {
         if (activeAccountId != null && activeAccountId != account.id) {
             flushActiveSessionDuration()
         }
@@ -351,23 +439,35 @@ class MainActivity : ComponentActivity() {
         val nowMs = System.currentTimeMillis()
         val updated = accounts.map { item ->
             if (item.id == account.id) {
-                item.copy(
-                    status = AccountStatus.ACTIVE,
-                    lastOpenedText = accountRepository.formatOpenedTimestamp(),
-                    openCount = item.openCount + 1,
-                    lastOpenedEpochMs = nowMs,
-                    unreadCount = 0
-                )
+                if (silent) {
+                    item.copy(status = AccountStatus.ACTIVE, unreadCount = 0)
+                } else {
+                    item.copy(
+                        status = AccountStatus.ACTIVE,
+                        lastOpenedText = accountRepository.formatOpenedTimestamp(),
+                        openCount = item.openCount + 1,
+                        lastOpenedEpochMs = nowMs,
+                        unreadCount = 0
+                    )
+                }
             } else {
                 item
             }
         }
         accounts = updated
         accountRepository.saveAccounts(updated)
-        accountRepository.recordDailyOpen()
-        dailyActivity = accountRepository.loadRecentDailyActivity()
+        if (!silent) {
+            accountRepository.recordDailyOpen()
+            dailyActivity = accountRepository.loadRecentDailyActivity()
+        }
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
         activeAccountId = account.id
+        // Tahap 1 — Boss preset instruction, auto-sent once on first
+        // Boss open, only if the Boss chat is empty, and never while
+        // the courier is running or driving the open.
+        if (account.isBoss && !silent && !courierRunning && !bossInstructionSent && !bossInstructionInFlight) {
+            sendBossInstruction(manual = false)
+        }
     }
 
     private fun createAndOpenAccount(label: String, accentId: String) {
@@ -390,9 +490,477 @@ class MainActivity : ComponentActivity() {
         activeAccountId = newAccount.id
     }
 
+    // ------------------------------------------------------------------
+    // Tahap 2 — Boss courier run (guided foreground run, see the field
+    // comment above). Started only from the "Jalankan tugas Bos" button
+    // on the Boss card, and only when the Boss's latest reply actually
+    // contains TUGAS lines.
+    //
+    // Rules enforced here (QC fixes):
+    // - A send result of "" / unknown / TIMEOUT is undelivered: the
+    //   run does not wait 180s and does not mark it delivered.
+    // - No fixed 2s delay: the run waits (up to 15s) for the composer
+    //   to be ready before sending.
+    // - The summary is only sent when the run was not interrupted,
+    //   and pending tasks are only cleared when the summary was
+    //   actually sent; otherwise tasks are kept for a later run.
+    // - Cleanup always runs, even on cancellation (NonCancellable).
+    // - Only Boss + 2 workers: tasks for a 3rd+ worker are reported
+    //   undelivered instead of evicting a warm WebView.
+    // ------------------------------------------------------------------
+
+    private fun isSendSuccess(result: String): Boolean =
+        result == "SENT" || result == "SENT_ENTER_FALLBACK"
+
+    /**
+     * Tahap 1 — Boss preset instruction. Sends
+     * BOSS_PRESET_INSTRUCTION to the Boss WebView so Gemini acts as
+     * manager. Manual taps always send (Ambri asked for it). The
+     * auto-send (first Boss open) only fires once per app run and
+     * only if the Boss chat is empty (no reply yet).
+     */
+    private fun sendBossInstruction(manual: Boolean) {
+        val boss = accounts.firstOrNull { it.isBoss } ?: return
+        if (courierRunning || bossInstructionInFlight) return
+        bossInstructionInFlight = true
+        lifecycleScope.launch {
+            try {
+                if (activeAccountId != boss.id) openAccount(boss)
+                if (!waitForComposerReady(boss.id, isBoss = true)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Kotak chat Gemini belum siap — coba lagi sebentar lagi.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                if (!manual) {
+                    if (bossInstructionSent) return@launch
+                    val existingReply = readReplySuspend(boss.id, isBoss = true)
+                    if (existingReply.isNotBlank()) {
+                        // Boss chat already has content: do not re-send
+                        // the preset over Ambri's conversation.
+                        bossInstructionSent = true
+                        return@launch
+                    }
+                }
+                val result = sendPromptSuspend(
+                    boss.id,
+                    MuseAccount.BOSS_PRESET_INSTRUCTION,
+                    isBoss = true
+                )
+                if (isSendSuccess(result)) {
+                    bossInstructionSent = true
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Instruksi Bos dikirim ke Gemini.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Instruksi Bos gagal dikirim ($result) — buka Bos dan kirim manual.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                bossInstructionInFlight = false
+            }
+        }
+    }
+
+    private fun startBossCourierRun(rerunCompleted: Boolean) {
+        val boss = accounts.firstOrNull { it.isBoss } ?: return
+        if (courierRunning) {
+            Toast.makeText(this, "Kurir Bos sedang berjalan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val workers = accounts.filter { !it.isBoss }
+        if (workers.size > 2) {
+            Toast.makeText(
+                this,
+                "Kurir dibatasi ke Boss + 2 pekerja (maks 3 WebView hangat). " +
+                    "Tugas untuk pekerja ke-3 ke atas tidak dijalankan.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        val allowedWorkerLabels = workers.take(2).map { it.label }
+        val tasksToRun: List<CourierTask> = if (rerunCompleted) {
+            bossPendingTasks + bossCompletedTasks
+        } else {
+            bossPendingTasks
+        }
+        if (tasksToRun.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Balasan Bos belum berisi TUGAS. Minta Gemini jawab dengan format TUGAS.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        courierRunning = true
+        courierJob = lifecycleScope.launch {
+            val results = mutableListOf<CourierResult>()
+            val attempted = mutableListOf<CourierTask>()
+            var interrupted = false
+            try {
+                for (task in tasksToRun) {
+                    if (!isActive || !isAppForeground) {
+                        interrupted = true
+                        break
+                    }
+                    val workerLabel = BossCourier.resolveWorker(task, workers.map { it.label })
+                    val worker = workerLabel?.let { label ->
+                        accounts.firstOrNull { !it.isBoss && it.label == label }
+                    }
+                    if (worker == null || worker.label !in allowedWorkerLabels) {
+                        val reason = if (worker == null) {
+                            "Pekerja tidak ditemukan: ${task.targetLabel}."
+                        } else {
+                            "Di luar batas 2 pekerja: ${task.targetLabel}."
+                        }
+                        results += CourierResult(task = task, resultText = reason, delivered = false)
+                        // Unknown worker: deterministic failure, mark
+                        // attempted so it is not re-run forever.
+                        // Limit-blocked worker: do NOT mark attempted —
+                        // it stays pending and may run if a worker slot
+                        // frees up.
+                        if (worker == null) attempted += task
+                        continue
+                    }
+                    // Open the worker in the foreground (warms its
+                    // WebView; Boss + 2 workers = the 3-warm cap) and
+                    // send the task once the composer is ready.
+                    // QC round 2 N2: do NOT check warmAccountIds
+                    // here — openAccount only sets state, the WebView
+                    // is created during recomposition, so a check
+                    // right after openAccount fires spuriously for
+                    // cold workers after restart. The warm check
+                    // lives AFTER waitForComposerReady below, which
+                    // gives composition time.
+                    openAccount(worker, silent = true)
+                    if (!isAppForeground) {
+                        interrupted = true
+                        break
+                    }
+                    if (!waitForComposerReady(worker.id, isBoss = false)) {
+                        results += CourierResult(
+                            task = task,
+                            resultText = "Kotak chat ${worker.label} belum siap.",
+                            delivered = false
+                        )
+                        attempted += task
+                        continue
+                    }
+                    // QC round 2 N2: warm check AFTER the composer
+                    // is ready (composition has happened by now, so
+                    // this no longer fires spuriously). Check the
+                    // Boss too, not just the worker: if the Boss was
+                    // evicted, the summary step would have to reload
+                    // Gemini from scratch, so stop the run instead
+                    // of burning the wait on a page that is not there.
+                    if (worker.id !in webViewManager.warmAccountIds ||
+                        boss.id !in webViewManager.warmAccountIds
+                    ) {
+                        val evicted = if (worker.id !in webViewManager.warmAccountIds) {
+                            worker.label
+                        } else {
+                            "Bos — Gemini"
+                        }
+                        interrupted = true
+                        results += CourierResult(
+                            task = task,
+                            resultText = "WebView $evicted tidak lagi hangat — kurir dijeda.",
+                            delivered = false
+                        )
+                        attempted += task
+                        break
+                    }
+                    // Snapshot the worker's reply BEFORE sending, so
+                    // waitForWorkerReply can only accept a NEW reply.
+                    // QC round 2 N8: the baseline is nullable — null
+                    // means the baseline read timed out ("no
+                    // baseline"), which is different from an empty
+                    // chat (""). QC round 3 #13: a null baseline
+                    // does NOT accept any non-blank reply — see
+                    // waitForWorkerReply, which re-snapshots on
+                    // the first poll after the send and only
+                    // accepts a change from that snapshot.
+                    val baselineReply: String? =
+                        readReplyOrNullSuspend(worker.id, isBoss = false)
+                    val sendResult = sendPromptSuspend(worker.id, task.taskText, isBoss = false)
+                    if (!isSendSuccess(sendResult)) {
+                        results += CourierResult(
+                            task = task,
+                            resultText = "Tidak bisa kirim ke ${worker.label} " +
+                                "($sendResult — selector UNVERIFIED-LIVE).",
+                            delivered = false
+                        )
+                        attempted += task
+                        continue
+                    }
+                    val reply = waitForWorkerReply(worker.id, baselineReply)
+                    results += CourierResult(
+                        task = task,
+                        resultText = reply.ifBlank { "(pekerja tidak membalas dalam batas waktu)" },
+                        delivered = reply.isNotBlank()
+                    )
+                    attempted += task
+                }
+            } catch (e: CancellationException) {
+                interrupted = true
+            } finally {
+                // Cleanup must always run, even on cancellation.
+                withContext(NonCancellable) {
+                    var summarySent = false
+                    try {
+                        if (!interrupted && results.isNotEmpty()) {
+                            openAccount(boss, silent = true)
+                            if (isAppForeground &&
+                                waitForComposerReady(boss.id, isBoss = true)
+                            ) {
+                                val summary = BossCourier.buildSummary(results)
+                                val summaryResult = sendPromptSuspend(
+                                    boss.id, summary, isBoss = true
+                                )
+                                summarySent = isSendSuccess(summaryResult)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        summarySent = false
+                    } finally {
+                        if (summarySent) {
+                            // QC round 2 N4: only DELIVERED tasks are
+                            // cleared from pending and marked completed.
+                            // Failed tasks (send failed, no reply,
+                            // worker not found, evicted) stay pending
+                            // so Gemini can retry them — without
+                            // needing "Jalankan ulang semua", which
+                            // would also re-run the successful ones.
+                            val deliveredKeys = results
+                                .filter { it.delivered }
+                                .map { BossCourier.taskKey(it.task) }.toSet()
+                            bossPendingTasks = bossPendingTasks.filter {
+                                BossCourier.taskKey(it) !in deliveredKeys
+                            }
+                            val completedKeys = bossCompletedTasks
+                                .map { BossCourier.taskKey(it) }.toSet()
+                            bossCompletedTasks = bossCompletedTasks +
+                                attempted.filter {
+                                    BossCourier.taskKey(it) in deliveredKeys &&
+                                        BossCourier.taskKey(it) !in completedKeys
+                                }
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Kurir selesai: ${results.count { it.delivered }}/${results.size} tugas terkirim.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            // Summary was NOT sent: keep every pending
+                            // task (attempted ones stay pending too, so
+                            // nothing is lost) and say so plainly.
+                            if (interrupted) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Kurir dijeda — tugas yang belum selesai tetap tersimpan.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Ringkasan ke Bos gagal dikirim — tugas tetap tersimpan, coba lagi.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        courierRunning = false
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Wait (polling, up to 15s) until the chat composer exists in the
+     * warm WebView. Replaces the old fixed 2s delay.
+     */
+    private suspend fun waitForComposerReady(profileId: String, isBoss: Boolean): Boolean {
+        val deadlineMs = SystemClock.elapsedRealtime() + 15_000L
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            // QC round 2 N1: this is a plain suspend fun on
+            // ComponentActivity (not a CoroutineScope), so bare
+            // `isActive` does not compile here — use the current
+            // coroutine context instead.
+            if (!currentCoroutineContext().isActive) return false
+            if (isComposerReadySuspend(profileId, isBoss)) return true
+            delay(500L)
+        }
+        return false
+    }
+
+    private suspend fun isComposerReadySuspend(profileId: String, isBoss: Boolean): Boolean =
+        withTimeoutOrNull(5_000L) {
+            suspendCancellableCoroutine { cont ->
+                webViewManager.isComposerReady(profileId, isBoss) { ready ->
+                    if (cont.isActive) cont.resume(ready)
+                }
+            }
+        } ?: false
+
+    private suspend fun sendPromptSuspend(
+        profileId: String,
+        text: String,
+        isBoss: Boolean
+    ): String = withTimeoutOrNull(10_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.sendPrompt(profileId, text, isBoss) { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+        }
+    } ?: "TIMEOUT"
+
+    private suspend fun readReplySuspend(profileId: String, isBoss: Boolean): String =
+        readReplyOrNullSuspend(profileId, isBoss) ?: ""
+
+    /**
+     * Nullable reply read: null means the JS callback never fired
+     * within 10s (timeout), "" means the page answered with an
+     * empty reply. QC round 2 N8: the courier needs the
+     * distinction — a timed-out baseline must be treated as "no
+     * baseline", not as an empty baseline, or the stale-accept
+     * window reopens.
+     */
+    private suspend fun readReplyOrNullSuspend(profileId: String, isBoss: Boolean): String? =
+        withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine { cont ->
+                webViewManager.readLastReplyText(profileId, isBoss) { text ->
+                    if (cont.isActive) cont.resume(text)
+                }
+            }
+        }
+
+    private suspend fun isGeneratingSuspend(profileId: String, isBoss: Boolean): Boolean =
+        withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine { cont ->
+                webViewManager.isGenerating(profileId, isBoss) { generating ->
+                    if (cont.isActive) cont.resume(generating)
+                }
+            }
+        } ?: true
+
+    /**
+     * Poll the worker's latest reply until a NEW reply (different
+     * from [baseline], the reply snapshot taken before the task was
+     * sent) stops changing and the site no longer shows a stop
+     * button, or the 180s cap is hit. Returns "" on timeout — the
+     * caller reports it as undelivered and never returns stale text
+     * as if it were the answer to this task.
+     *
+     * QC round 2 N8 (old rule, superseded by #13 below): [baseline]
+     * is null when the baseline read timed out ("no baseline") —
+     * then ANY non-blank reply was accepted, because there was no
+     * stale text to mistake it for, and a timed-out baseline was
+     * no longer confused with an empty chat (""). QC round 3 #13: that rule had a
+     * stale-accept window — a null baseline plus an old reply
+     * still on screen plus a missed stop button meant the old
+     * reply was stable across 2 polls and returned as success.
+     * So a null baseline is now re-snapshotted on the first
+     * poll AFTER the send (see below): the first text seen
+     * after sending becomes the baseline, and only a CHANGE
+     * from it is accepted. Trade-off, same as the known
+     * residual limit: if the worker already replied within
+     * the first 2 s poll, that new reply is seeded as the
+     * baseline and the run times out instead of returning
+     * stale text — a false timeout, not a false success.
+     * Known residual limit: if the baseline
+     * is a real non-empty reply and the worker answers with
+     * EXACTLY the same text, the two cannot be told apart by
+     * text alone, so that reply still times out instead of
+     * being returned as stale text — a false timeout, not a
+     * false success.
+     */
+    private suspend fun waitForWorkerReply(workerId: String, baseline: String?): String {
+        // QC round 3 #13 (null-baseline rule): when the pre-send
+        // baseline timed out (null), there is no trusted snapshot
+        // of the old reply, so the first text observed AFTER the
+        // send is seeded as the baseline and is never accepted
+        // itself — only a later change from it counts as the new
+        // reply. A non-null baseline keeps the old behaviour.
+        var postSendBaseline: String? = baseline
+        var postSendSeeded: Boolean = baseline != null
+        var lastText = baseline ?: ""
+        var stablePolls = 0
+        val deadlineMs = SystemClock.elapsedRealtime() + 180_000L
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            // QC round 2 N1: plain suspend fun — see
+            // waitForComposerReady for why bare `isActive` is wrong here.
+            if (!currentCoroutineContext().isActive) return ""
+            delay(2000L)
+            val text = readReplySuspend(workerId, isBoss = false)
+            val generating = isGeneratingSuspend(workerId, isBoss = false)
+            if (!postSendSeeded) {
+                postSendBaseline = text
+                postSendSeeded = true
+                lastText = text
+                stablePolls = 0
+                continue
+            }
+            val isNewReply = text.isNotBlank() &&
+                (postSendBaseline.isNullOrEmpty() || text != postSendBaseline)
+            if (isNewReply && !generating) {
+                if (text == lastText) {
+                    stablePolls++
+                    if (stablePolls >= 2) return text
+                } else {
+                    stablePolls = 0
+                }
+            } else {
+                stablePolls = 0
+            }
+            lastText = text
+        }
+        return ""
+    }
+
     private fun renameAccount(account: MuseAccount, newLabel: String) {
+        // Boss rename is blocked: the courier matches workers by
+        // label, and the Boss slot must stay "Bos — Gemini".
+        if (account.isBoss) {
+            Toast.makeText(this, "Nama Profil Bos tidak bisa diubah.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cleanLabel = newLabel.trim()
+        if (cleanLabel.isEmpty()) return
+        // QC round 2 item 15: a worker must not take the Boss
+        // label — the courier and the preset instruction treat
+        // "Bos — Gemini" as the single Boss slot, so a worker
+        // with that label would be mistaken for the Boss.
+        if (BossCourier.normalizeLabel(cleanLabel) ==
+            BossCourier.normalizeLabel("Bos — Gemini")
+        ) {
+            Toast.makeText(
+                this,
+                "Nama \"Bos — Gemini\" khusus untuk Profil Bos.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        // No duplicate worker labels: the courier resolves UNTUK by
+        // label, so two workers with the same label would be ambiguous.
+        val duplicate = accounts.any {
+            it.id != account.id && !it.isBoss &&
+                BossCourier.normalizeLabel(it.label) == BossCourier.normalizeLabel(cleanLabel)
+        }
+        if (duplicate) {
+            Toast.makeText(
+                this,
+                "Nama \"$cleanLabel\" sudah dipakai pekerja lain.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val updated = accounts.map { item ->
-            if (item.id == account.id) item.copy(label = newLabel) else item
+            if (item.id == account.id) item.copy(label = cleanLabel) else item
         }
         accounts = updated
         accountRepository.saveAccounts(updated)
@@ -458,6 +1026,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deleteAccount(account: MuseAccount) {
+        // Tahap 1 — Boss: the single Boss slot cannot be deleted
+        // (reset its session from its card menu instead).
+        if (account.isBoss) {
+            Toast.makeText(this, "Profil Bos tidak bisa dihapus.", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (activeAccountId == account.id) {
             sessionStartElapsedMs = 0L
             activeAccountId = null
@@ -549,6 +1123,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        courierJob?.cancel()
         flushActiveSessionDuration()
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null

@@ -78,6 +78,11 @@ import java.util.Locale
 @Composable
 fun AccountSwitcherScreen(
     accounts: List<MuseAccount>,
+    // Tahap 1 — Boss: single Gemini slot, shown on top; workers below.
+    bossAccount: MuseAccount? = null,
+    bossPendingTaskCount: Int = 0,
+    bossCompletedTaskCount: Int = 0,
+    courierRunning: Boolean = false,
     selectedHomeTab: HomeTab,
     selectedFilter: AccountFilter,
     telemetry: HomeTelemetry,
@@ -88,6 +93,9 @@ fun AccountSwitcherScreen(
     onFilterSelected: (AccountFilter) -> Unit,
     onRefreshTelemetry: () -> Unit,
     onOpenAccount: (MuseAccount) -> Unit,
+    onRunBossCourier: () -> Unit = {},
+    onRunBossCourierRerun: () -> Unit = {},
+    onSendBossInstruction: () -> Unit = {},
     onAddAccountClick: () -> Unit,
     onRenameAccount: (MuseAccount, String) -> Unit,
     onResetSession: (MuseAccount) -> Unit,
@@ -110,6 +118,10 @@ fun AccountSwitcherScreen(
                 when (tab) {
                     HomeTab.ACCOUNTS -> AccountsPage(
                         accounts = accounts,
+                        bossAccount = bossAccount,
+                        bossPendingTaskCount = bossPendingTaskCount,
+                        bossCompletedTaskCount = bossCompletedTaskCount,
+                        courierRunning = courierRunning,
                         selectedFilter = selectedFilter,
                         telemetry = telemetry,
                         warmAccountIds = warmAccountIds,
@@ -117,6 +129,9 @@ fun AccountSwitcherScreen(
                         onFilterSelected = onFilterSelected,
                         onRefreshTelemetry = onRefreshTelemetry,
                         onOpenAccount = onOpenAccount,
+                        onRunBossCourier = onRunBossCourier,
+                        onRunBossCourierRerun = onRunBossCourierRerun,
+                        onSendBossInstruction = onSendBossInstruction,
                         onAddAccountClick = onAddAccountClick,
                         onRename = { renamingAccount = it },
                         onReset = { resettingAccount = it },
@@ -168,7 +183,7 @@ fun AccountSwitcherScreen(
                 ) {
                     MobileFloatingNavDock(
                         selectedTab = selectedHomeTab,
-                        accountsCount = accounts.size,
+                        accountsCount = accounts.count { !it.isBoss },
                         warmCount = warmAccountIds.size,
                         museOnline = telemetry.museOnline,
                         onTabSelected = onHomeTabSelected,
@@ -224,7 +239,11 @@ fun AccountSwitcherScreen(
     resettingAccount?.let { target ->
         ConfirmActionDialog(
             title = "Reset Sesi Akun?",
-            message = "Cookie dan penyimpanan lokal untuk \"${target.label}\" akan dibersihkan. Anda perlu login ulang ke muse.ai pada profil ini.",
+            message = if (target.isBoss) {
+                "Cookie dan penyimpanan lokal untuk \"${target.label}\" akan dibersihkan. Anda perlu login ulang ke gemini.google.com pada profil ini."
+            } else {
+                "Cookie dan penyimpanan lokal untuk \"${target.label}\" akan dibersihkan. Anda perlu login ulang ke muse.ai pada profil ini."
+            },
             confirmLabel = "Reset Sesi",
             isDestructive = true,
             onDismiss = { resettingAccount = null },
@@ -253,6 +272,10 @@ fun AccountSwitcherScreen(
 @Composable
 private fun AccountsPage(
     accounts: List<MuseAccount>,
+    bossAccount: MuseAccount? = null,
+    bossPendingTaskCount: Int = 0,
+    bossCompletedTaskCount: Int = 0,
+    courierRunning: Boolean = false,
     selectedFilter: AccountFilter,
     telemetry: HomeTelemetry,
     warmAccountIds: Set<String>,
@@ -260,20 +283,26 @@ private fun AccountsPage(
     onFilterSelected: (AccountFilter) -> Unit,
     onRefreshTelemetry: () -> Unit,
     onOpenAccount: (MuseAccount) -> Unit,
+    onRunBossCourier: () -> Unit = {},
+    onRunBossCourierRerun: () -> Unit = {},
+    onSendBossInstruction: () -> Unit = {},
     onAddAccountClick: () -> Unit,
     onRename: (MuseAccount) -> Unit,
     onReset: (MuseAccount) -> Unit,
     onDelete: (MuseAccount) -> Unit
 ) {
-    val activeCount = remember(accounts) { accounts.count { it.status == AccountStatus.ACTIVE } }
-    val newCount = remember(accounts) { accounts.count { it.status == AccountStatus.NEW } }
-    val maxOpens = remember(accounts) { accounts.maxOfOrNull { it.openCount }?.coerceAtLeast(1) ?: 1 }
+    // Tahap 1 — Boss: workers only here; the Boss lives in its own
+    // section on top and is never counted as a worker.
+    val workers = remember(accounts) { accounts.filter { !it.isBoss } }
+    val activeCount = remember(workers) { workers.count { it.status == AccountStatus.ACTIVE } }
+    val newCount = remember(workers) { workers.count { it.status == AccountStatus.NEW } }
+    val maxOpens = remember(workers) { workers.maxOfOrNull { it.openCount }?.coerceAtLeast(1) ?: 1 }
 
-    val filteredAccounts = remember(accounts, selectedFilter) {
+    val filteredAccounts = remember(workers, selectedFilter) {
         when (selectedFilter) {
-            AccountFilter.ALL -> accounts
-            AccountFilter.ACTIVE -> accounts.filter { it.status == AccountStatus.ACTIVE }
-            AccountFilter.NEW -> accounts.filter { it.status == AccountStatus.NEW }
+            AccountFilter.ALL -> workers
+            AccountFilter.ACTIVE -> workers.filter { it.status == AccountStatus.ACTIVE }
+            AccountFilter.NEW -> workers.filter { it.status == AccountStatus.NEW }
         }
     }
 
@@ -299,6 +328,117 @@ private fun AccountsPage(
             )
         }
 
+        // Tahap 1 — Bos (Gemini), 1 akun saja, di atas pekerja.
+        // Tahap 2 — tombol kurir: hanya aktif kalau balasan Bos
+        // terakhir berisi TUGAS; chat biasa tidak diteruskan.
+        bossAccount?.let { boss ->
+            item(key = "boss_section", contentType = "boss_section") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Bos — Gemini",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MuseColors.Ink
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = MuseColors.SurfaceWhite,
+                            border = BorderStroke(1.dp, MuseColors.BorderSubtle)
+                        ) {
+                            Text(
+                                text = "1 akun",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MuseColors.TealInk,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    AccountProfileCard(
+                        account = boss,
+                        isWarmInRam = boss.id in warmAccountIds,
+                        hasSavedCookie = boss.id in cookieAccountIds,
+                        maxOpens = maxOpens,
+                        onOpen = { onOpenAccount(boss) },
+                        onRename = { onRename(boss) },
+                        onReset = { onReset(boss) },
+                        onDelete = { onDelete(boss) }
+                    )
+                    Surface(
+                        onClick = { if (!courierRunning && bossPendingTaskCount > 0) onRunBossCourier() },
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (bossPendingTaskCount > 0 && !courierRunning) MuseColors.Yellow else MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    courierRunning -> "Kurir Bos sedang berjalan…"
+                                    bossPendingTaskCount > 0 -> "▶ Jalankan tugas Bos ($bossPendingTaskCount)"
+                                    else -> "Belum ada TUGAS dari Bos"
+                                },
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                color = MuseColors.Ink,
+                                maxLines = 2
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = { if (!courierRunning) onSendBossInstruction() },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MuseColors.SurfaceWhite,
+                            border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Kirim instruksi Bos",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                color = MuseColors.Ink,
+                                maxLines = 2,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                            )
+                        }
+                        if (bossCompletedTaskCount > 0) {
+                            Surface(
+                                onClick = { if (!courierRunning) onRunBossCourierRerun() },
+                                shape = RoundedCornerShape(16.dp),
+                                color = MuseColors.SurfaceWhite,
+                                border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Jalankan ulang semua ($bossCompletedTaskCount)",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = MuseColors.Ink,
+                                    maxLines = 2,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Bos: kirim instruksi ini sekali di chat Gemini — “${MuseAccount.BOSS_PRESET_INSTRUCTION}”",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MuseColors.TextSecondary
+                    )
+                }
+            }
+        }
+
         item(key = "filter_section", contentType = "filter_section") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -317,7 +457,7 @@ private fun AccountsPage(
                         border = BorderStroke(1.dp, MuseColors.BorderSubtle)
                     ) {
                         Text(
-                            text = "${filteredAccounts.size}/${accounts.size} profil",
+                            text = "${filteredAccounts.size}/${workers.size} profil",
                             style = MaterialTheme.typography.labelMedium,
                             color = MuseColors.TealInk,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -327,7 +467,7 @@ private fun AccountsPage(
 
                 DarkPillFilterDock(
                     selectedFilter = selectedFilter,
-                    allCount = accounts.size,
+                    allCount = workers.size,
                     activeCount = activeCount,
                     newCount = newCount,
                     onFilterSelected = onFilterSelected
@@ -894,20 +1034,25 @@ private fun AccountProfileCard(
                                 onReset()
                             }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Hapus Akun", color = MuseColors.DangerRed) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = null,
-                                    tint = MuseColors.DangerRed
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            }
-                        )
+                        // Boss: no "Hapus Akun" item at all — the single
+                        // Boss slot cannot be deleted, so do not offer
+                        // a confirm dialog that then refuses.
+                        if (!account.isBoss) {
+                            DropdownMenuItem(
+                                text = { Text("Hapus Akun", color = MuseColors.DangerRed) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MuseColors.DangerRed
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -971,7 +1116,9 @@ private fun AccountProfileCard(
                         }
 
                         Text(
-                            text = if (account.usageQuota == null) {
+                            text = if (account.isBoss) {
+                                "gemini.google.com • ${account.lastOpenedText}"
+                            } else if (account.usageQuota == null) {
                                 "muse.ai • ${account.lastOpenedText} • Buka akun utk auto-sync"
                             } else {
                                 "muse.ai • ${account.lastOpenedText}"

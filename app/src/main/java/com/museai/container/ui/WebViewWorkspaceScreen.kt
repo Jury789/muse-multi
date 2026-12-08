@@ -408,7 +408,7 @@ private fun ExpandedQuickBar(
                     )
                 }
                 Text(
-                    text = "muse.ai",
+                    text = if (activeAccount.isBoss) "gemini.google.com" else "muse.ai",
                     style = MaterialTheme.typography.bodySmall,
                     color = MuseColors.WorkspaceTextSecondary
                 )

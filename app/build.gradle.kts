@@ -26,6 +26,17 @@ android {
     }
 
     signingConfigs {
+        // Fixed debug keystore (keystore/debug.p12) so every GitHub
+        // Actions build signs with the SAME key and installs as an
+        // update over the previous APK. Without this, each runner
+        // generates a fresh debug key and Android refuses the update.
+        create("debug") {
+            storeFile = rootProject.file("keystore/debug.p12")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeType = "PKCS12"
+        }
         if (keystorePropertiesFile.exists()) {
             create("release") {
                 storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
@@ -37,6 +48,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

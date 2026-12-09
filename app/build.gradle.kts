@@ -30,7 +30,9 @@ android {
         // Actions build signs with the SAME key and installs as an
         // update over the previous APK. Without this, each runner
         // generates a fresh debug key and Android refuses the update.
-        create("debug") {
+        // AGP already creates a "debug" SigningConfig, so configure
+        // it with getByName instead of create.
+        getByName("debug") {
             storeFile = rootProject.file("keystore/debug.p12")
             storePassword = "android"
             keyAlias = "androiddebugkey"

@@ -100,8 +100,8 @@ data class MuseAccount(
         const val BOSS_PROFILE_ID = "boss_gemini"
 
         /**
-         * Boss preset instruction. Shown / sent to Gemini at the first
-         * Boss session so Gemini acts as manager, not worker: it must
+         * Boss preset instruction. Sent to Gemini only manually
+         * ("Kirim instruksi Bos") so Gemini acts as manager, not worker: it must
          * divide tasks instead of answering directly, and answer only
          * in the TUGAS format the courier parses.
          */

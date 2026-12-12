@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -28,6 +30,11 @@ import com.museai.container.ui.MuseUsageQuota
 import org.json.JSONObject
 
 class MuseWebViewManager {
+    // Set by MainActivity onResume/onPause. JS entry points must
+    // never wake global timers while backgrounded (heat fix).
+    @Volatile
+    var appForeground: Boolean = true
+
     private val cachedWebViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
     private val progressCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val usageCallbacks = mutableMapOf<String, (MuseUsageQuota, Boolean) -> Unit>()
@@ -67,8 +74,9 @@ class MuseWebViewManager {
      * paths alone race with waitForComposerReady/sendPrompt.
      */
     private fun ensureWebViewAwake(webView: WebView) {
+        if (!appForeground) return
         runCatching {
-            webView.resumeTimers()
+            if (appForeground) webView.resumeTimers()
             webView.onResume()
         }
     }
@@ -101,7 +109,9 @@ class MuseWebViewManager {
      * Type [text] into the chat composer of the warm WebView for
      * [profileId] and send it. [isBoss] selects the Gemini selectors,
      * otherwise the Muse selectors. Result is delivered to [onResult]
-     * as 'SENT', 'SENT_ENTER_FALLBACK', 'NO_INPUT' or 'NO_WEBVIEW'.
+     * as 'TYPED_CLICK_SCHEDULED', 'TYPED_NO_BUTTON', 'NO_INPUT' or
+     * 'NO_WEBVIEW' — typed is NOT sent; the caller must verify the
+     * composer emptied before claiming SENT (1.3.3-bos).
      */
     fun sendPrompt(
         profileId: String,
@@ -181,6 +191,38 @@ class MuseWebViewManager {
     }
 
     /**
+     * Generating state with an explicit unknown: true/false only
+     * when the page answered, null when there is no warm WebView
+     * or the JS callback gave no usable value. Send verification
+     * uses this so an unknown/timeout can never count as proof a
+     * message was submitted.
+     */
+    fun isGeneratingState(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (Boolean?) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult(null)
+            return
+        }
+        ensureWebViewAwake(webView)
+        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MUSE_IS_GENERATING_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                onResult(
+                    when (raw?.trim()) {
+                        "true" -> true
+                        "false" -> false
+                        else -> null
+                    }
+                )
+            }
+        }
+    }
+
+    /**
      * True when the chat composer exists in the warm WebView, i.e. the
      * page has loaded far enough to accept a prompt. Used by the
      * courier's ready-wait instead of a fixed delay.
@@ -200,6 +242,67 @@ class MuseWebViewManager {
         webView.post {
             webView.evaluateJavascript(js) { raw ->
                 onResult(raw?.trim() == "true")
+            }
+        }
+    }
+
+    /**
+     * Current composer text, or null when there is no warm WebView /
+     * no composer. "" means the composer exists and is empty. Used
+     * to (a) refuse to append a Boss prompt onto text Ambri already
+     * typed, and (b) verify a send really submitted: a sent message
+     * leaves the composer empty, a merely-typed one does not
+     * (live bug 2026-12-13: preset text sat unsent in Gemini).
+     */
+    fun readComposerText(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (String?) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult(null)
+            return
+        }
+        ensureWebViewAwake(webView)
+        val js = if (isBoss) GEMINI_COMPOSER_TEXT_JS else MUSE_COMPOSER_TEXT_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                // The JS returns null when no composer exists and a
+                // string (possibly "") otherwise; evaluateJavascript
+                // JSON-encodes strings, so a bare "null" is distinct.
+                if (raw.isNullOrBlank() || raw.trim() == "null") {
+                    onResult(null)
+                } else {
+                    onResult(decodeJsString(raw))
+                }
+            }
+        }
+    }
+
+    /**
+     * Click the chat send button if a visible, enabled one is found
+     * near the composer. Result "CLICKED" or "NO_BUTTON". Used by
+     * the send verification loop when typed text is still sitting
+     * in the composer (the framework may enable the button a beat
+     * after insertion, and Gemini's Indonesian UI labels it
+     * "Kirim pesan", which the old "Send"-only selector missed).
+     */
+    fun clickSendButton(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("NO_WEBVIEW")
+            return
+        }
+        ensureWebViewAwake(webView)
+        val js = if (isBoss) GEMINI_CLICK_SEND_JS else MUSE_CLICK_SEND_JS
+        webView.post {
+            webView.evaluateJavascript(js) { raw ->
+                onResult(decodeJsString(raw))
             }
         }
     }
@@ -256,7 +359,7 @@ class MuseWebViewManager {
         cachedWebViews[account.id]?.let { existing ->
             (existing.parent as? ViewGroup)?.removeView(existing)
             existing.post {
-                existing.resumeTimers()
+                if (appForeground) existing.resumeTimers()
                 existing.onResume()
                 existing.requestLayout()
                 existing.invalidate()
@@ -601,26 +704,12 @@ class MuseWebViewManager {
 
             if (parsed.weeklyUsedPercent == null && parsed.additionalUsedPercent == null) return
 
-            val webView = cachedWebViews[accountId]
-            if (webView != null) {
-                webView.post {
-                    usageCallbacks[accountId]?.invoke(parsed, isManual)
-                }
-            } else {
-                usageCallbacks[accountId]?.invoke(parsed, isManual)
-            }
+            postToWebView { usageCallbacks[accountId]?.invoke(parsed, isManual) }
         }
 
         @JavascriptInterface
         fun onSyncFailed() {
-            val webView = cachedWebViews[accountId]
-            if (webView != null) {
-                webView.post {
-                    syncFailedCallbacks[accountId]?.invoke()
-                }
-            } else {
-                syncFailedCallbacks[accountId]?.invoke()
-            }
+            postToWebView { syncFailedCallbacks[accountId]?.invoke() }
         }
 
         @JavascriptInterface
@@ -675,7 +764,10 @@ class MuseWebViewManager {
             if (webView != null) {
                 webView.post(block)
             } else {
-                block()
+                // Evicted WebView: still deliver on the main
+                // thread, never on the JS bridge thread (queue
+                // state is Compose state).
+                Handler(Looper.getMainLooper()).post(block)
             }
         }
     }
@@ -703,6 +795,15 @@ class MuseWebViewManager {
         // / message-content).
         // --------------------------------------------------------------
 
+        // Send-button finder shared shape (duplicated per site
+        // because these are plain JS strings): exact labels first
+        // ("Send message" / Indonesian "Kirim pesan" — live bug
+        // 2026-12-13: Gemini's UI on Ambri's phone is Indonesian,
+        // so the old button[aria-label*="Send"] never matched and
+        // the synthetic Enter did not submit), then send-ish
+        // classes/testids, preferring a visible enabled button
+        // near the composer so a stray "Kirim masukan" (feedback)
+        // button elsewhere on the page is not clicked.
         private val MUSE_SEND_JS = """
             (function(){
               var root=document.querySelector('[data-hatch-composer-root]');
@@ -711,11 +812,9 @@ class MuseWebViewManager {
               if(!ed) ed=document.querySelector('[data-lexical-editor="true"]');
               if(!ed) ed=document.querySelector('textarea');
               if(!ed) return 'NO_INPUT';
+              var existing=(typeof ed.value==='string'?ed.value:(ed.innerText||'')).trim();
+              if(existing) return 'COMPOSER_NOT_EMPTY';
               ed.focus();
-              // UNVERIFIED-LIVE: if the composer is a Lexical
-              // contenteditable div (NOT a textarea), the textarea
-              // value setter does nothing — insert via execCommand
-              // and fail loudly (NO_INPUT) if insertion fails.
               var isLexical = ed.getAttribute && ed.getAttribute('data-lexical-editor') === 'true';
               if (isLexical || ed.isContentEditable) {
                 var ok=false;
@@ -731,39 +830,170 @@ class MuseWebViewManager {
                 ed.dispatchEvent(new Event('input',{bubbles:true}));
                 ed.dispatchEvent(new Event('change',{bubbles:true}));
               }
-              var btn=document.querySelector('button[aria-label="Send"]');
-              if(btn && !btn.disabled){ btn.click(); return 'SENT'; }
-              // UNVERIFIED-LIVE: muse.ai has no stable send button in the
-              // sources above; Enter is the documented submit key.
+              function findSendButton(){
+                var sels=['button[aria-label="Send"]','button[aria-label="Kirim"]',
+                  'button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
+                  'button[data-testid*="send" i]','button.send-button'];
+                var edRect=ed.getBoundingClientRect();
+                var best=null,bestScore=-1;
+                for(var i=0;i<sels.length;i++){
+                  var nodes=document.querySelectorAll(sels[i]);
+                  for(var j=0;j<nodes.length;j++){
+                    var b=nodes[j];
+                    if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
+                    var r=b.getBoundingClientRect();
+                    if(r.width===0||r.height===0) continue;
+                    var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
+                    var score=(sels.length-i)*100000-dist;
+                    if(score>bestScore){bestScore=score;best=b;}
+                  }
+                }
+                return best;
+              }
+              var btn=findSendButton();
+              if(btn){
+                // The framework may enable/attach the real handler
+                // a beat after insertion; click now and again
+                // shortly after. The caller verifies the composer
+                // actually emptied before claiming SENT.
+                btn.click();
+                return 'TYPED_CLICK_SCHEDULED';
+              }
               ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
               ed.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              return 'SENT_ENTER_FALLBACK';
+              return 'TYPED_NO_BUTTON';
             })()
         """.trimIndent()
 
         private val GEMINI_SEND_JS = """
             (function(){
               var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
+                ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
                 ||document.querySelector('[contenteditable="true"][role="textbox"]')
                 ||document.querySelector('div.ql-editor[contenteditable="true"]')
                 ||document.querySelector('div.ql-editor');
               if(!ed) return 'NO_INPUT';
+              if((ed.innerText||'').trim()) return 'COMPOSER_NOT_EMPTY';
               ed.focus();
               var inserted=false;
               try{ inserted=document.execCommand('insertText',false,__PROMPT_JSON__); }
               catch(e){ inserted=false; }
               if(!inserted){
-                // execCommand failed (or returned false): do NOT claim
-                // the text was sent. Report it so the caller can retry
-                // or report undelivered instead of waiting 180s.
                 return 'NO_INPUT';
               }
               ed.dispatchEvent(new Event('input',{bubbles:true}));
-              var btn=document.querySelector('button[aria-label="Send message"]')
-                ||document.querySelector('button[aria-label*="Send"]');
-              if(btn && !btn.disabled){ btn.click(); return 'SENT'; }
+              ed.dispatchEvent(new Event('change',{bubbles:true}));
+              function findSendButton(){
+                var sels=['button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
+                  'button[aria-label="Send"]','button[aria-label="Kirim"]',
+                  'button.send-button','button[data-testid*="send" i]',
+                  'button[aria-label*="send message" i]','button[aria-label*="kirim pesan" i]'];
+                var edRect=ed.getBoundingClientRect();
+                var best=null,bestScore=-1;
+                for(var i=0;i<sels.length;i++){
+                  var nodes=document.querySelectorAll(sels[i]);
+                  for(var j=0;j<nodes.length;j++){
+                    var b=nodes[j];
+                    if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
+                    var r=b.getBoundingClientRect();
+                    if(r.width===0||r.height===0) continue;
+                    var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
+                    var score=(sels.length-i)*100000-dist;
+                    if(score>bestScore){bestScore=score;best=b;}
+                  }
+                }
+                return best;
+              }
+              var btn=findSendButton();
+              if(btn){
+                btn.click();
+                return 'TYPED_CLICK_SCHEDULED';
+              }
               ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              return 'SENT_ENTER_FALLBACK';
+              ed.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
+              return 'TYPED_NO_BUTTON';
+            })()
+        """.trimIndent()
+
+        private val MUSE_COMPOSER_TEXT_JS = """
+            (function(){
+              var root=document.querySelector('[data-hatch-composer-root]');
+              var ed=root?root.querySelector('textarea'):null;
+              if(!ed) ed=document.querySelector('textarea[aria-label="Message"]');
+              if(!ed) ed=document.querySelector('[data-lexical-editor="true"]');
+              if(!ed) ed=document.querySelector('textarea');
+              if(!ed) return null;
+              if(typeof ed.value==='string') return ed.value;
+              return ed.innerText||'';
+            })()
+        """.trimIndent()
+
+        private val GEMINI_COMPOSER_TEXT_JS = """
+            (function(){
+              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
+                ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
+                ||document.querySelector('[contenteditable="true"][role="textbox"]')
+                ||document.querySelector('div.ql-editor[contenteditable="true"]')
+                ||document.querySelector('div.ql-editor');
+              if(!ed) return null;
+              return ed.innerText||'';
+            })()
+        """.trimIndent()
+
+        private val MUSE_CLICK_SEND_JS = """
+            (function(){
+              var root=document.querySelector('[data-hatch-composer-root]');
+              var ed=root?root.querySelector('textarea'):null;
+              if(!ed) ed=document.querySelector('textarea[aria-label="Message"], [data-lexical-editor="true"], textarea');
+              var sels=['button[aria-label="Send"]','button[aria-label="Kirim"]',
+                'button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
+                'button[data-testid*="send" i]','button.send-button'];
+              var edRect=ed?ed.getBoundingClientRect():{top:0,left:0};
+              var best=null,bestScore=-1;
+              for(var i=0;i<sels.length;i++){
+                var nodes=document.querySelectorAll(sels[i]);
+                for(var j=0;j<nodes.length;j++){
+                  var b=nodes[j];
+                  if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
+                  var r=b.getBoundingClientRect();
+                  if(r.width===0||r.height===0) continue;
+                  var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
+                  var score=(sels.length-i)*100000-dist;
+                  if(score>bestScore){bestScore=score;best=b;}
+                }
+              }
+              if(!best) return 'NO_BUTTON';
+              best.click();
+              return 'CLICKED';
+            })()
+        """.trimIndent()
+
+        private val GEMINI_CLICK_SEND_JS = """
+            (function(){
+              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
+                ||document.querySelector('[contenteditable="true"][role="textbox"]')
+                ||document.querySelector('div.ql-editor');
+              var sels=['button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
+                'button[aria-label="Send"]','button[aria-label="Kirim"]',
+                'button.send-button','button[data-testid*="send" i]',
+                'button[aria-label*="send message" i]','button[aria-label*="kirim pesan" i]'];
+              var edRect=ed?ed.getBoundingClientRect():{top:0,left:0};
+              var best=null,bestScore=-1;
+              for(var i=0;i<sels.length;i++){
+                var nodes=document.querySelectorAll(sels[i]);
+                for(var j=0;j<nodes.length;j++){
+                  var b=nodes[j];
+                  if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
+                  var r=b.getBoundingClientRect();
+                  if(r.width===0||r.height===0) continue;
+                  var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
+                  var score=(sels.length-i)*100000-dist;
+                  if(score>bestScore){bestScore=score;best=b;}
+                }
+              }
+              if(!best) return 'NO_BUTTON';
+              best.click();
+              return 'CLICKED';
             })()
         """.trimIndent()
 
@@ -778,7 +1008,9 @@ class MuseWebViewManager {
 
         private val GEMINI_LAST_REPLY_JS = """
             (function(){
-              var nodes=document.querySelectorAll('model-response, .model-response-text, message-content');
+              var nodes=document.querySelectorAll('model-response');
+              if(!nodes.length) nodes=document.querySelectorAll('message-content');
+              if(!nodes.length) nodes=document.querySelectorAll('.model-response-text');
               if(!nodes.length) return '';
               var last=nodes[nodes.length-1];
               return last.innerText ? last.innerText.trim() : '';
@@ -786,7 +1018,7 @@ class MuseWebViewManager {
         """.trimIndent()
 
         private val MUSE_IS_GENERATING_JS =
-            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], [data-testid=\"hatch-composer-stop-button\"]');})()"
+            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i], [data-testid=\"hatch-composer-stop-button\"]');})()"
 
         // UNVERIFIED-LIVE: same composer selectors as the send JS.
         private val MUSE_COMPOSER_READY_JS =
@@ -800,7 +1032,7 @@ class MuseWebViewManager {
         // be stable across two polls, so a missed stop button alone
         // cannot mark a half-written reply as finished.
         private val GEMINI_IS_GENERATING_JS =
-            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i]');})()"
+            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
 
         /**
          * Tahap 1 — Gemini reply observer. Mirrors the Muse extended
@@ -832,7 +1064,13 @@ class MuseWebViewManager {
                 if (!window.__geminiBossSettled) return;
                 var nodes;
                 try {
-                  nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
+                  nodes = document.querySelectorAll('model-response');
+                  if (!nodes.length) {
+                    nodes = document.querySelectorAll('message-content');
+                  }
+                  if (!nodes.length) {
+                    nodes = document.querySelectorAll('.model-response-text');
+                  }
                 } catch (e) { return; }
                 if (!nodes.length) return;
                 var last = nodes[nodes.length - 1];

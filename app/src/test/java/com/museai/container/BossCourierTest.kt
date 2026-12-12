@@ -52,7 +52,7 @@ class BossCourierTest {
                 "TUGAS: Cek biaya | UNTUK: Muse 2"
         )
         assertEquals(2, tasks.size)
-        assertEquals("Hitung pacing untuk 4000, 5000 dan 6961 pohon", tasks[0].taskText)
+        assertEquals("Hitung pacing\nuntuk 4000, 5000 dan 6961 pohon", tasks[0].taskText)
     }
 
     @Test
@@ -188,6 +188,167 @@ class BossCourierTest {
         assertEquals("fp2", refreshed.first())
         assertEquals("fp1", refreshed.last())
         assertEquals(50, refreshed.size)
+    }
+
+    @Test
+    fun `UNTUK at end of long continuation paragraph parses`() {
+        // Live bug 2026-12-13: Gemini's motion-graphic tasks end
+        // with "...link hasilnya. | UNTUK: Muse 2" as the last
+        // sentence of a long paragraph. The old parser dropped
+        // both tasks, so no queue appeared on Ambri's phone.
+        val tasks = BossCourier.parseTasks(
+            "TUGAS: Buat storyboard dari naskah ini.\n" +
+                "Detik 0-3 stickman lemas, detik 3-8 dia minum, " +
+                "detik 8-15 dia melompat energik.\n" +
+                "Tulis timing per detik dengan rapi. | UNTUK: Muse 1\n" +
+                "TUGAS: Buat animasi Three.js 2D meniru desain karakter ini.\n" +
+                "character.applyJump(phase, baseY, 1.4) sambil " +
+                "character.updateWave(elapsed, 0.35).\n" +
+                "12.5 s.d. 15 detik: setExpression(\"happy\"), geser stickman " +
+                "ke kiri dan botol ke kanan, animasikan badge " +
+                "\"Cek keranjang kuning\" dengan efek pop-bounce.\n" +
+                "Kerjakan dengan rapi, pastikan responsif di layar 9:16, " +
+                "tidak ada error console, dan balas dengan link hasilnya. | UNTUK: Muse 2"
+        )
+        assertEquals(2, tasks.size)
+        assertEquals("Muse 1", tasks[0].targetLabel)
+        assertEquals("Muse 2", tasks[1].targetLabel)
+        assertTrue(tasks[0].taskText.contains("timing per detik"))
+        assertTrue(tasks[1].taskText.contains("link hasilnya."))
+        assertFalse(tasks[1].taskText.contains("UNTUK"))
+    }
+
+    @Test
+    fun `numbered bold and heading TUGAS prefixes parse`() {
+        val tasks = BossCourier.parseTasks(
+            "1. **TUGAS:** Buat naskah | UNTUK: Muse 1.\n" +
+                "## TUGAS: Buat animasi\n" +
+                "Selesai dengan rapi | UNTUK Muse 2"
+        )
+        assertEquals(2, tasks.size)
+        assertEquals("Buat naskah", tasks[0].taskText)
+        assertEquals("Muse 1", tasks[0].targetLabel)
+        assertEquals("Muse 2", tasks[1].targetLabel)
+    }
+
+    @Test
+    fun `ordinary untuk without marker is not a target`() {
+        val tasks = BossCourier.parseTasks(
+            "TUGAS: Hitung pacing untuk Muse 1 dan Muse 2\n" +
+                "untuk 4000, 5000 dan 6961 pohon"
+        )
+        // No UNTUK marker anywhere: the task has no target and
+        // must be dropped rather than guessed.
+        assertTrue(tasks.isEmpty())
+    }
+
+    @Test
+    fun `motion graphic template carries theme duration and cta`() {
+        val prompt = BossTemplates.motionGraphicPrompt(
+            theme = "botol minum 1 liter",
+            durationSeconds = 15,
+            callToAction = "Cek keranjang kuning"
+        )
+        assertTrue(prompt.contains("botol minum 1 liter"))
+        assertTrue(prompt.contains("durasi 15 detik"))
+        assertTrue(prompt.contains("Cek keranjang kuning"))
+        assertTrue(prompt.contains("createCharacter()"))
+        assertTrue(prompt.contains("TUGAS: [isi tugas lengkap] | UNTUK: [Muse 1 / Muse 2]"))
+        assertTrue(prompt.contains("Jangan taruh naskah, desain, atau kode hanya di Canvas"))
+
+        val other = BossTemplates.motionGraphicPrompt(
+            theme = "sepatu lari ringan",
+            durationSeconds = 20,
+            callToAction = "Lihat di etalase"
+        )
+        assertTrue(other.contains("sepatu lari ringan"))
+        assertTrue(other.contains("durasi 20 detik"))
+        assertTrue(other.contains("jangan memaksa botol"))
+    }
+
+
+    @Test
+    fun `bold UNTUK with colon inside bold parses`() {
+        val tasks = BossCourier.parseTasks(
+            "**TUGAS:** Buat naskah | **UNTUK:** Muse 1\n" +
+                "- **TUGAS**: Buat animasi UNTUK: **Muse 2**"
+        )
+        assertEquals(2, tasks.size)
+        assertEquals("Muse 1", tasks[0].targetLabel)
+        assertEquals("Muse 2", tasks[1].targetLabel)
+    }
+
+    @Test
+    fun `lines after target neither retarget nor pollute task`() {
+        val tasks = BossCourier.parseTasks(
+            "TUGAS: Tugas A | UNTUK: Muse 1\n" +
+                "Catatan contoh | UNTUK: Muse 2\n" +
+                "TUGAS: Tugas B\n" +
+                "Kerjakan rapi. | UNTUK: Muse 2\n" +
+                "Semoga membantu, kabari saya kalau sudah jadi."
+        )
+        assertEquals(2, tasks.size)
+        assertEquals("Tugas A", tasks[0].taskText)
+        assertEquals("Muse 1", tasks[0].targetLabel)
+        assertEquals("Muse 2", tasks[1].targetLabel)
+        assertFalse(tasks[1].taskText.contains("Semoga membantu"))
+    }
+
+    @Test
+    fun `non-drink themes are not forced into bottle scene`() {
+        for (theme in listOf("sabun cair", "hair dryer", "botol parfum")) {
+            val prompt = BossTemplates.motionGraphicPrompt(theme, 15, "Cek etalase")
+            assertTrue(theme, prompt.contains("jangan memaksa botol"))
+            assertFalse(theme, prompt.contains("minum dari botolnya"))
+        }
+        val drink = BossTemplates.motionGraphicPrompt(
+            "botol minum 1 liter", 15, "Cek keranjang kuning"
+        )
+        assertTrue(drink.contains("minum dari botolnya"))
+    }
+
+    @Test
+    fun `code line breaks survive parsing`() {
+        // Gemini puts example code in the task for Muse 2; a //
+        // comment must not swallow the rest of the task.
+        val tasks = BossCourier.parseTasks(
+            "TUGAS: Pakai kode ini:\n" +
+                "// buat karakter\n" +
+                "createCharacter();\n" +
+                "// lompat\n" +
+                "jump(); | UNTUK: Muse 2"
+        )
+        assertEquals(1, tasks.size)
+        assertTrue(tasks[0].taskText.contains("// buat karakter\ncreateCharacter();"))
+        assertTrue(tasks[0].taskText.contains("// lompat\njump();"))
+        assertEquals("Muse 2", tasks[0].targetLabel)
+    }
+
+    @Test
+    fun `colon-less UNTUK on own line parses but untuk prose does not`() {
+        val tasks = BossCourier.parseTasks(
+            "TUGAS: Buat naskah\nUNTUK Muse 1\n" +
+                "TUGAS: Buat animasi\n**UNTUK** Muse 2"
+        )
+        assertEquals(2, tasks.size)
+        assertEquals("Muse 1", tasks[0].targetLabel)
+        assertEquals("Muse 2", tasks[1].targetLabel)
+        // Ordinary continuation starting with "untuk" is not a target.
+        assertTrue(
+            BossCourier.parseTasks("TUGAS: Atur jadwal\nuntuk pacing besok").isEmpty()
+        )
+    }
+
+    @Test
+    fun `canned drink theme is not forced into bottle scene`() {
+        val prompt = BossTemplates.motionGraphicPrompt(
+            "kaleng minuman", 15, "Cek etalase"
+        )
+        assertTrue(prompt.contains("jangan memaksa botol"))
+        assertFalse(prompt.contains("minum dari botolnya"))
+        assertTrue(prompt.contains("Tugas pertama diakhiri | UNTUK: Muse 1"))
+        assertTrue(prompt.contains("Tugas kedua diakhiri | UNTUK: Muse 2"))
+        assertTrue(prompt.contains("Jangan bertanya klarifikasi"))
     }
 
     @Test

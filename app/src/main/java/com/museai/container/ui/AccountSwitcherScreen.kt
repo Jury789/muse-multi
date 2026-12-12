@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -78,6 +80,11 @@ fun AccountSwitcherScreen(
     bossPendingTaskCount: Int = 0,
     bossCompletedTaskCount: Int = 0,
     courierRunning: Boolean = false,
+    bossPromptInFlight: Boolean = false,
+    templateTheme: String = "",
+    templateDuration: Int = 15,
+    templateCta: String = "Cek keranjang kuning",
+    onTemplateInputChanged: (String, Int, String) -> Unit = { _, _, _ -> },
     selectedHomeTab: HomeTab,
     selectedFilter: AccountFilter,
     telemetry: HomeTelemetry,
@@ -92,6 +99,7 @@ fun AccountSwitcherScreen(
     onRunBossCourierRerun: () -> Unit = {},
     onClearBossPendingTasks: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
+    onSendMotionGraphicTemplate: (String, Int, String) -> Unit = { _, _, _ -> },
     onAddAccountClick: () -> Unit,
     onRenameAccount: (MuseAccount, String) -> Unit,
     onResetSession: (MuseAccount) -> Unit,
@@ -118,6 +126,11 @@ fun AccountSwitcherScreen(
                         bossPendingTaskCount = bossPendingTaskCount,
                         bossCompletedTaskCount = bossCompletedTaskCount,
                         courierRunning = courierRunning,
+                        bossPromptInFlight = bossPromptInFlight,
+                        templateTheme = templateTheme,
+                        templateDuration = templateDuration,
+                        templateCta = templateCta,
+                        onTemplateInputChanged = onTemplateInputChanged,
                         selectedFilter = selectedFilter,
                         telemetry = telemetry,
                         warmAccountIds = warmAccountIds,
@@ -129,6 +142,7 @@ fun AccountSwitcherScreen(
                         onRunBossCourierRerun = onRunBossCourierRerun,
                         onClearBossPendingTasks = onClearBossPendingTasks,
                         onSendBossInstruction = onSendBossInstruction,
+                        onSendMotionGraphicTemplate = onSendMotionGraphicTemplate,
                         onAddAccountClick = onAddAccountClick,
                         onRename = { renamingAccount = it },
                         onReset = { resettingAccount = it },
@@ -273,6 +287,11 @@ private fun AccountsPage(
     bossPendingTaskCount: Int = 0,
     bossCompletedTaskCount: Int = 0,
     courierRunning: Boolean = false,
+    bossPromptInFlight: Boolean = false,
+    templateTheme: String = "",
+    templateDuration: Int = 15,
+    templateCta: String = "Cek keranjang kuning",
+    onTemplateInputChanged: (String, Int, String) -> Unit = { _, _, _ -> },
     selectedFilter: AccountFilter,
     telemetry: HomeTelemetry,
     warmAccountIds: Set<String>,
@@ -284,6 +303,7 @@ private fun AccountsPage(
     onRunBossCourierRerun: () -> Unit = {},
     onClearBossPendingTasks: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
+    onSendMotionGraphicTemplate: (String, Int, String) -> Unit = { _, _, _ -> },
     onAddAccountClick: () -> Unit,
     onRename: (MuseAccount) -> Unit,
     onReset: (MuseAccount) -> Unit,
@@ -297,6 +317,7 @@ private fun AccountsPage(
     val maxOpens = remember(workers) { workers.maxOfOrNull { it.openCount }?.coerceAtLeast(1) ?: 1 }
 
     var showClearBossQueueDialog by remember { mutableStateOf(false) }
+    var showMotionTemplateDialog by remember { mutableStateOf(false) }
 
     val filteredAccounts = remember(workers, selectedFilter) {
         when (selectedFilter) {
@@ -393,7 +414,7 @@ private fun AccountsPage(
                             )
                         }
                     }
-                    if (bossPendingTaskCount > 0 && !courierRunning) {
+                    if (bossPendingTaskCount > 0 && !courierRunning && !bossPromptInFlight) {
                         Surface(
                             onClick = { showClearBossQueueDialog = true },
                             shape = RoundedCornerShape(16.dp),
@@ -428,7 +449,7 @@ private fun AccountsPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
-                            onClick = { if (!courierRunning) onSendBossInstruction() },
+                            onClick = { if (!courierRunning && !bossPromptInFlight) onSendBossInstruction() },
                             shape = RoundedCornerShape(16.dp),
                             color = MuseColors.SurfaceWhite,
                             border = BorderStroke(1.dp, MuseColors.BorderSubtle),
@@ -460,11 +481,47 @@ private fun AccountsPage(
                             }
                         }
                     }
+                    Surface(
+                        onClick = {
+                            if (!courierRunning && !bossPromptInFlight) {
+                                showMotionTemplateDialog = true
+                            }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        color = MuseColors.TealBg,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Template Motion Graphic",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                            color = MuseColors.TealInk,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        )
+                    }
                     Text(
-                        text = "Bos: kirim instruksi ini sekali di chat Gemini — “${MuseAccount.BOSS_PRESET_INSTRUCTION}”",
+                        text = "Template menyusun perintah lengkap ke Gemini otomatis. " +
+                            "Instruksi Bos hanya dikirim manual lewat tombol di atas.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MuseColors.TextSecondary
                     )
+                    if (showMotionTemplateDialog) {
+                        MotionGraphicTemplateDialog(
+                            initialTheme = templateTheme,
+                            initialDurationSeconds = templateDuration,
+                            initialCallToAction = templateCta,
+                            onDismiss = { showMotionTemplateDialog = false },
+                            onDraftSaved = { theme, duration, cta ->
+                                onTemplateInputChanged(theme, duration, cta)
+                            },
+                            onConfirm = { theme, duration, cta ->
+                                onTemplateInputChanged(theme, duration, cta)
+                                showMotionTemplateDialog = false
+                                onSendMotionGraphicTemplate(theme, duration, cta)
+                            }
+                        )
+                    }
                     if (showClearBossQueueDialog) {
                         ConfirmActionDialog(
                             title = "Hapus antrean Bos?",
@@ -1565,6 +1622,153 @@ private fun RenameAccountDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
+                Text("Batal", color = MuseColors.TextSecondary)
+            }
+        }
+    )
+}
+
+
+/**
+ * Template Motion Graphic form: Ambri fills theme/product,
+ * duration and final CTA text; the app composes the full Gemini
+ * command (BossTemplates.motionGraphicPrompt) so he never has to
+ * write the long prompt by hand.
+ */
+@Composable
+private fun MotionGraphicTemplateDialog(
+    initialTheme: String,
+    initialDurationSeconds: Int,
+    initialCallToAction: String,
+    onDraftSaved: (theme: String, durationSeconds: Int, callToAction: String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (theme: String, durationSeconds: Int, callToAction: String) -> Unit
+) {
+    var theme by remember { mutableStateOf(initialTheme) }
+    var durationSeconds by remember { mutableStateOf(initialDurationSeconds) }
+    var callToAction by remember { mutableStateOf(initialCallToAction) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MuseColors.Teal,
+        unfocusedBorderColor = MuseColors.BorderStrong,
+        focusedTextColor = MuseColors.Ink,
+        unfocusedTextColor = MuseColors.Ink,
+        focusedLabelColor = MuseColors.Teal,
+        unfocusedLabelColor = MuseColors.TextSecondary,
+        cursorColor = MuseColors.Teal
+    )
+
+    AlertDialog(
+        onDismissRequest = {
+            onDraftSaved(theme, durationSeconds, callToAction)
+            onDismiss()
+        },
+        containerColor = MuseColors.SurfaceWhite,
+        title = {
+            Text(
+                text = "Template Motion Graphic",
+                style = MaterialTheme.typography.titleMedium,
+                color = MuseColors.Ink
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = "Gemini membuat naskah + desain karakter, lalu " +
+                        "membagi tugas ke Muse 1 dan Muse 2.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextSecondary
+                )
+                OutlinedTextField(
+                    value = theme,
+                    onValueChange = {
+                        if (it.length <= 80) theme = it
+                        errorText = null
+                    },
+                    singleLine = true,
+                    label = { Text("Tema / produk") },
+                    isError = errorText != null && theme.isBlank(),
+                    placeholder = { Text("botol minum 1 liter") },
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Durasi",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MuseColors.Ink
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(10, 15, 20, 30).forEach { seconds ->
+                        val selected = durationSeconds == seconds
+                        Surface(
+                            onClick = { durationSeconds = seconds },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) MuseColors.Yellow else MuseColors.SurfaceWhite,
+                            border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "${seconds}d",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.ExtraBold
+                                ),
+                                color = MuseColors.Ink,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = callToAction,
+                    onValueChange = {
+                        if (it.length <= 60) callToAction = it
+                        errorText = null
+                    },
+                    singleLine = true,
+                    label = { Text("Teks akhir / CTA") },
+                    isError = errorText != null && callToAction.isBlank(),
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                errorText?.let { error ->
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MuseColors.DangerRed
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    when {
+                        theme.isBlank() ->
+                            errorText = "Tema/produk belum diisi."
+                        callToAction.isBlank() ->
+                            errorText = "Teks akhir/CTA belum diisi."
+                        else -> onConfirm(
+                            theme.trim(), durationSeconds, callToAction.trim()
+                        )
+                    }
+                }
+            ) {
+                Text("Kirim ke Bos", color = MuseColors.Teal, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    onDraftSaved(theme, durationSeconds, callToAction)
+                    onDismiss()
+                }
+            ) {
                 Text("Batal", color = MuseColors.TextSecondary)
             }
         }

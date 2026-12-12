@@ -112,9 +112,11 @@ class MainActivity : ComponentActivity() {
     private var dismissedBossReplyFingerprints: List<String> = emptyList()
     private var courierJob: Job? = null
     private var courierRunning by mutableStateOf(false)
-    private var bossInstructionSent = false
     private var bossInstructionInFlight by mutableStateOf(false)
     private var bossInstructionJob: Job? = null
+    private var templateTheme by mutableStateOf("")
+    private var templateDuration by mutableIntStateOf(15)
+    private var templateCta by mutableStateOf("Cek keranjang kuning")
     private var isAppForeground = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -169,6 +171,15 @@ class MainActivity : ComponentActivity() {
                         bossPendingTaskCount = bossPendingTasks.size,
                         bossCompletedTaskCount = bossCompletedTasks.size,
                         courierRunning = courierRunning,
+                        bossPromptInFlight = bossInstructionInFlight,
+                        templateTheme = templateTheme,
+                        templateDuration = templateDuration,
+                        templateCta = templateCta,
+                        onTemplateInputChanged = { theme, duration, cta ->
+                            templateTheme = theme
+                            templateDuration = duration
+                            templateCta = cta
+                        },
                         selectedHomeTab = selectedHomeTab,
                         selectedFilter = selectedFilter,
                         telemetry = telemetry,
@@ -182,7 +193,10 @@ class MainActivity : ComponentActivity() {
                         onRunBossCourier = { startBossCourierRun(rerunCompleted = false) },
                         onRunBossCourierRerun = { startBossCourierRun(rerunCompleted = true) },
                         onClearBossPendingTasks = { clearBossPendingTasks() },
-                        onSendBossInstruction = { sendBossInstruction(manual = true) },
+                        onSendBossInstruction = { sendBossInstruction() },
+                        onSendMotionGraphicTemplate = { theme, duration, cta ->
+                            sendMotionGraphicTemplate(theme, duration, cta)
+                        },
                         onAddAccountClick = { if (!bossBusyToast()) showAddSheet = true },
                         onRenameAccount = { target, newLabel -> renameAccount(target, newLabel) },
                         onResetSession = { target -> if (!bossBusyToast()) resetAccountSession(target) },
@@ -359,6 +373,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isAppForeground = true
+        webViewManager.appForeground = true
         val currentId = activeAccountId
         if (currentId != null) {
             if (sessionStartElapsedMs == 0L) {
@@ -372,6 +387,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         isAppForeground = false
+        webViewManager.appForeground = false
         // Courier guard: a courier run is a guided foreground run.
         // If the app goes to the background, stop it instead of
         // burning up to 180s per worker on paused WebViews. The
@@ -571,12 +587,13 @@ class MainActivity : ComponentActivity() {
         // attach listener resumes it then.
         webViewManager.resumeActiveWebView(account.id)
         activeAccountId = account.id
-        // Tahap 1 — Boss preset instruction, auto-sent once on first
-        // Boss open, only if the Boss chat is empty, and never while
-        // the courier is running or driving the open.
-        if (account.isBoss && !silent && !courierRunning && !bossInstructionSent && !bossInstructionInFlight) {
-            sendBossInstruction(manual = false)
-        }
+        // 1.3.3-bos: NO auto preset instruction on Boss open. The
+        // old auto-send filled the Gemini composer on every app
+        // run (its sent-flag was memory-only) and the text often
+        // sat there unsent, annoying Ambri and risking a generic
+        // task reply. The preset is manual-only now ("Kirim
+        // instruksi Bos"), and the Motion Graphic template prompt
+        // is self-contained.
     }
 
     private fun createAndOpenAccount(label: String, accentId: String) {
@@ -618,19 +635,67 @@ class MainActivity : ComponentActivity() {
     //   undelivered instead of evicting a warm WebView.
     // ------------------------------------------------------------------
 
-    private fun isSendSuccess(result: String): Boolean =
-        result == "SENT" || result == "SENT_ENTER_FALLBACK"
+    // Only a verified send counts: typed-but-unsent text in the
+    // composer is NOT success (live bug 2026-12-13).
+    private fun isSendSuccess(result: String): Boolean = result == "SENT"
 
     /**
-     * Tahap 1 — Boss preset instruction. Sends
-     * BOSS_PRESET_INSTRUCTION to the Boss WebView so Gemini acts as
-     * manager. Manual taps always send (Ambri asked for it). The
-     * auto-send (first Boss open) only fires once per app run and
-     * only if the Boss chat is empty (no reply yet).
+     * Manual Boss preset instruction ("Kirim instruksi Bos").
+     * 1.3.3-bos: manual only — the old auto-send on Boss open
+     * filled the Gemini composer every app run and often never
+     * submitted. The Motion Graphic template is self-contained
+     * and does not need the preset first.
      */
-    private fun sendBossInstruction(manual: Boolean) {
+    private fun sendBossInstruction() {
+        sendBossPrompt(
+            prompt = MuseAccount.BOSS_PRESET_INSTRUCTION,
+            successMessage = "Instruksi Bos terkirim ke Gemini."
+        )
+    }
+
+    /** Template Motion Graphic: build the full Gemini command in-app. */
+    private fun sendMotionGraphicTemplate(
+        theme: String,
+        durationSeconds: Int,
+        callToAction: String
+    ) {
+        if (theme.isBlank() || callToAction.isBlank()) {
+            Toast.makeText(
+                this,
+                "Isi tema/produk dan teks akhir dulu.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        sendBossPrompt(
+            prompt = BossTemplates.motionGraphicPrompt(
+                theme = theme,
+                durationSeconds = durationSeconds,
+                callToAction = callToAction
+            ),
+            successMessage = "Template Motion Graphic terkirim ke Bos — " +
+                "tunggu balasan TUGAS-nya, lalu jalankan kurir."
+        )
+    }
+
+    /**
+     * Send one prompt to the Boss (Gemini) chat with the same
+     * guards as the courier: foreground only, composer-ready
+     * wait, navigation locked while in flight (bossInstruction-
+     * InFlight), refuse to append onto text Ambri already typed,
+     * and only claim success when the send is verified (composer
+     * emptied / Gemini generating), never for merely-typed text.
+     */
+    private fun sendBossPrompt(prompt: String, successMessage: String) {
         val boss = accounts.firstOrNull { it.isBoss } ?: return
-        if (courierRunning || bossInstructionInFlight) return
+        if (courierRunning || bossInstructionInFlight) {
+            Toast.makeText(
+                this,
+                "Kurir Bos sedang berjalan — tunggu sampai selesai dulu.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         bossInstructionInFlight = true
         bossInstructionJob = lifecycleScope.launch {
             try {
@@ -644,36 +709,60 @@ class MainActivity : ComponentActivity() {
                     ).show()
                     return@launch
                 }
-                if (!manual) {
-                    if (bossInstructionSent) return@launch
-                    val existingReply = readReplySuspend(boss.id, isBoss = true)
-                    if (existingReply.isNotBlank()) {
-                        // Boss chat already has content: do not re-send
-                        // the preset over Ambri's conversation.
-                        bossInstructionSent = true
-                        return@launch
-                    }
-                }
-                if (!isAppForeground) return@launch
-                val result = sendPromptSuspend(
-                    boss.id,
-                    MuseAccount.BOSS_PRESET_INSTRUCTION,
-                    isBoss = true
-                )
-                if (isSendSuccess(result)) {
-                    bossInstructionSent = true
+                val existingComposer = readComposerTextSuspend(boss.id, isBoss = true)
+                if (existingComposer == null) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Instruksi Bos dikirim ke Gemini.",
+                        "Kotak chat Gemini belum bisa dibaca — coba lagi sebentar lagi.",
                         Toast.LENGTH_SHORT
                     ).show()
-                } else {
+                    return@launch
+                }
+                if (existingComposer.isNotBlank()) {
+                    // Never append onto Ambri's text (including a
+                    // leftover unsent preset from 1.3.2). The Boss
+                    // chat is open now so he can clear it himself.
                     Toast.makeText(
                         this@MainActivity,
-                        "Instruksi Bos gagal dikirim ($result) — buka Bos dan kirim manual.",
+                        "Kotak chat Gemini masih ada teks — hapus dulu, lalu kirim lagi.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                if (!isAppForeground) return@launch
+                val baselineReply = readReplyOrNullSuspend(boss.id, isBoss = true)
+                val result = sendPromptVerifiedSuspend(
+                    boss.id, prompt, isBoss = true, baselineReply = baselineReply
+                )
+                when {
+                    isSendSuccess(result) -> Toast.makeText(
+                        this@MainActivity, successMessage, Toast.LENGTH_LONG
+                    ).show()
+                    result == "TYPED_NOT_SENT" -> Toast.makeText(
+                        this@MainActivity,
+                        "Teks sudah terketik di Gemini tapi belum terkirim — " +
+                            "tap tombol kirim (panah) di Gemini.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    result == "COMPOSER_NOT_EMPTY" -> Toast.makeText(
+                        this@MainActivity,
+                        "Kotak chat Gemini masih ada teks — hapus dulu, lalu kirim lagi.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    else -> Toast.makeText(
+                        this@MainActivity,
+                        "Gagal kirim ke Gemini ($result) — buka Bos dan kirim manual.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Gagal kirim ke Gemini — buka Bos dan kirim manual.",
+                    Toast.LENGTH_LONG
+                ).show()
             } finally {
                 bossInstructionInFlight = false
             }
@@ -705,7 +794,7 @@ class MainActivity : ComponentActivity() {
      * tasks and "Jalankan ulang semua" are left untouched.
      */
     private fun clearBossPendingTasks() {
-        if (courierRunning) {
+        if (courierRunning || bossInstructionInFlight) {
             Toast.makeText(this, "Kurir Bos sedang berjalan.", Toast.LENGTH_SHORT).show()
             return
         }
@@ -732,7 +821,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startBossCourierRun(rerunCompleted: Boolean) {
         val boss = accounts.firstOrNull { it.isBoss } ?: return
-        if (courierRunning) {
+        if (courierRunning || bossInstructionInFlight) {
             Toast.makeText(this, "Kurir Bos sedang berjalan.", Toast.LENGTH_SHORT).show()
             return
         }
@@ -761,6 +850,48 @@ class MainActivity : ComponentActivity() {
         }
         courierRunning = true
         courierJob = lifecycleScope.launch {
+            // Preflight: the summary must be sendable to Gemini
+            // BEFORE workers spend tokens. A leftover draft in the
+            // Boss composer would block the summary, keep delivered
+            // tasks pending, and a re-run would duplicate them.
+            // QC2 B1: preflight is inside try/catch — backgrounding
+            // here cancels the job, and courierRunning must never
+            // stay true forever (navigation would lock for good).
+            try {
+                openAccount(boss, silent = true)
+                val bossComposerReady = isAppForeground &&
+                    waitForComposerReady(boss.id, isBoss = true)
+                val bossComposer = if (bossComposerReady) {
+                    readComposerTextSuspend(boss.id, isBoss = true)
+                } else {
+                    null
+                }
+                if (bossComposer == null || bossComposer.isNotBlank()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (bossComposer == null) {
+                            "Kotak chat Gemini belum siap — kurir belum dijalankan."
+                        } else {
+                            "Kotak chat Gemini masih ada teks — hapus dulu, " +
+                                "baru jalankan kurir."
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                    courierRunning = false
+                    return@launch
+                }
+            } catch (e: CancellationException) {
+                courierRunning = false
+                throw e
+            } catch (e: Exception) {
+                courierRunning = false
+                Toast.makeText(
+                    this@MainActivity,
+                    "Kurir belum bisa mulai — coba lagi sebentar lagi.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
             val results = mutableListOf<CourierResult>()
             val attempted = mutableListOf<CourierTask>()
             var interrupted = false
@@ -849,7 +980,10 @@ class MainActivity : ComponentActivity() {
                     // accepts a change from that snapshot.
                     val baselineReply: String? =
                         readReplyOrNullSuspend(worker.id, isBoss = false)
-                    val sendResult = sendPromptSuspend(worker.id, task.taskText, isBoss = false)
+                    val sendResult = sendPromptVerifiedSuspend(
+                        worker.id, task.taskText, isBoss = false,
+                        baselineReply = baselineReply
+                    )
                     if (!isSendSuccess(sendResult)) {
                         results += CourierResult(
                             task = task,
@@ -874,6 +1008,7 @@ class MainActivity : ComponentActivity() {
                 // Cleanup must always run, even on cancellation.
                 withContext(NonCancellable) {
                     var summarySent = false
+                    var summaryResultCode = ""
                     try {
                         if (!interrupted && results.isNotEmpty()) {
                             // QC tahap 3: this finally runs in
@@ -890,9 +1025,13 @@ class MainActivity : ComponentActivity() {
                                     isAppForeground
                                 ) {
                                     val summary = BossCourier.buildSummary(results)
-                                    val summaryResult = sendPromptSuspend(
-                                        boss.id, summary, isBoss = true
+                                    val bossBaseline =
+                                        readReplyOrNullSuspend(boss.id, isBoss = true)
+                                    val summaryResult = sendPromptVerifiedSuspend(
+                                        boss.id, summary, isBoss = true,
+                                        baselineReply = bossBaseline
                                     )
+                                    summaryResultCode = summaryResult
                                     summarySent = isSendSuccess(summaryResult)
                                 } else if (!isAppForeground) {
                                     interrupted = true
@@ -944,7 +1083,13 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 Toast.makeText(
                                     this@MainActivity,
-                                    "Ringkasan ke Bos gagal dikirim — tugas tetap tersimpan, coba lagi.",
+                                    if (summaryResultCode == "COMPOSER_NOT_EMPTY") {
+                                        "Ringkasan belum terkirim: kotak chat Gemini " +
+                                            "masih ada teks. Hapus teks itu dulu — " +
+                                            "jangan jalankan kurir lagi sebelum bersih."
+                                    } else {
+                                        "Ringkasan ke Bos gagal dikirim — tugas tetap tersimpan, coba lagi."
+                                    },
                                     Toast.LENGTH_LONG
                                 ).show()
                             }
@@ -998,6 +1143,140 @@ class MainActivity : ComponentActivity() {
             }
         }
     } ?: "TIMEOUT"
+
+    private suspend fun readComposerTextSuspend(
+        profileId: String,
+        isBoss: Boolean
+    ): String? = withTimeoutOrNull(5_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.readComposerText(profileId, isBoss) { text ->
+                if (cont.isActive) cont.resume(text)
+            }
+        }
+    }
+
+    private suspend fun clickSendButtonSuspend(
+        profileId: String,
+        isBoss: Boolean
+    ): String = withTimeoutOrNull(5_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.clickSendButton(profileId, isBoss) { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+        }
+    } ?: "TIMEOUT"
+
+    /**
+     * Type [text] and only report "SENT" when the submit is
+     * verified: the composer emptied, the site is generating, or
+     * a new reply appeared. Typed-but-unsent text (live bug
+     * 2026-12-13: Gemini's Indonesian "Kirim pesan" button was
+     * missed by the old selector and synthetic Enter did not
+     * submit) retries the send-button click, then reports
+     * "TYPED_NOT_SENT" honestly instead of claiming success.
+     * Refuses to type onto a non-empty composer
+     * ("COMPOSER_NOT_EMPTY") so Ambri's draft is never merged.
+     * Never polls while backgrounded (would wake JS timers).
+     */
+    private suspend fun sendPromptVerifiedSuspend(
+        profileId: String,
+        text: String,
+        isBoss: Boolean,
+        baselineReply: String? = null
+    ): String {
+        if (!isAppForeground) return "NOT_SENT_BACKGROUND"
+        val composerBefore = readComposerTextSuspend(profileId, isBoss)
+            ?: return "NO_INPUT"
+        if (composerBefore.isNotBlank()) return "COMPOSER_NOT_EMPTY"
+        // Baseline generating state: generation that was already
+        // running (or unknown) can never prove THIS send submitted.
+        val wasGenerating = isGeneratingStateSuspend(profileId, isBoss)
+
+        val typed = sendPromptSuspend(profileId, text, isBoss)
+        if (typed == "NO_INPUT" || typed == "NO_WEBVIEW" ||
+            typed == "COMPOSER_NOT_EMPTY"
+        ) {
+            return typed
+        }
+        // TIMEOUT / "" (JS error) may still have typed+clicked
+        // late; the proof rules below decide, never the code alone.
+        val sentProbe = text.trim().replace(Regex("\\s+"), " ").take(60)
+        var typedConfirmed = false
+        val deadlineMs = SystemClock.elapsedRealtime() + 8_000L
+        var clickRetries = 0
+        var lastClickMs = SystemClock.elapsedRealtime()
+        var firstPoll = true
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (!currentCoroutineContext().isActive) return "TYPED_NOT_SENT"
+            if (!isAppForeground) return "TYPED_NOT_SENT"
+            delay(if (firstPoll) 150L else 500L)
+            firstPoll = false
+            if (!isAppForeground) return "TYPED_NOT_SENT"
+            val composer = readComposerTextSuspend(profileId, isBoss)
+            val composerNormalised = composer
+                ?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+            if (composerNormalised.isNotEmpty() &&
+                sentProbe.isNotEmpty() &&
+                composerNormalised.contains(sentProbe)
+            ) {
+                // The text really landed in the composer.
+                typedConfirmed = true
+            }
+            if (composer != null && composer.isBlank()) {
+                // Empty composer is proof only with corroboration:
+                // text was seen typed, or generation/reply newly
+                // started. Empty alone could be a rejected insert.
+                if (typedConfirmed) return "SENT"
+                if (!isAppForeground) return "TYPED_NOT_SENT"
+                if (wasGenerating == false &&
+                    isGeneratingStateSuspend(profileId, isBoss) == true
+                ) {
+                    return "SENT"
+                }
+                if (wasGenerating == false && baselineReply != null) {
+                    if (!isAppForeground) return "TYPED_NOT_SENT"
+                    val reply = readReplyOrNullSuspend(profileId, isBoss)
+                    if (!reply.isNullOrBlank() && reply != baselineReply) {
+                        return "SENT"
+                    }
+                }
+                // Keep waiting: generation may start a beat later.
+            }
+            // While our text still sits in the composer, generating
+            // or a changing old reply proves nothing about THIS send.
+            val nowMs = SystemClock.elapsedRealtime()
+            if (typedConfirmed &&
+                composerNormalised.contains(sentProbe) &&
+                clickRetries < 2 && nowMs - lastClickMs >= 1_500L &&
+                isAppForeground
+            ) {
+                clickRetries++
+                lastClickMs = nowMs
+                clickSendButtonSuspend(profileId, isBoss)
+            }
+        }
+        if (!isAppForeground) return "TYPED_NOT_SENT"
+        val finalComposer = readComposerTextSuspend(profileId, isBoss)
+        return when {
+            finalComposer != null && finalComposer.isBlank() && typedConfirmed ->
+                "SENT"
+            finalComposer != null && finalComposer.isNotBlank() ->
+                "TYPED_NOT_SENT"
+            else -> "UNKNOWN_SEND_RESULT"
+        }
+    }
+
+    /** Generating state, or null when unknown (never proof of send). */
+    private suspend fun isGeneratingStateSuspend(
+        profileId: String,
+        isBoss: Boolean
+    ): Boolean? = withTimeoutOrNull(5_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.isGeneratingState(profileId, isBoss) { generating ->
+                if (cont.isActive) cont.resume(generating)
+            }
+        }
+    }
 
     private suspend fun readReplySuspend(profileId: String, isBoss: Boolean): String =
         readReplyOrNullSuspend(profileId, isBoss) ?: ""

@@ -13,9 +13,12 @@ import java.security.MessageDigest
  *
  * Task format the courier parses from a Gemini reply (tolerant):
  *   TUGAS: [isi tugas] | UNTUK: [Muse 1 / Muse 2]
- * Also accepted: a bullet prefix (-, •, *), UNTUK on its own line or
- * without the '|' separator, and task text that continues on the
- * following lines until the next TUGAS line or the end of the reply.
+ * Also accepted: a bullet/number/heading/bold prefix, UNTUK on its
+ * own line or without the '|' separator, "| UNTUK: <label>" at the
+ * end of ANY continuation line (Gemini puts it at the end of a long
+ * final paragraph — live bug 2026-12-13), and task text that
+ * continues on the following lines until the next TUGAS line or
+ * the end of the reply.
  *
  * Rules:
  * - Casual Gemini chat with no TUGAS line is NOT forwarded (empty list).
@@ -133,16 +136,57 @@ object BossCourier {
         return if (merged.size <= max) merged else merged.takeLast(max)
     }
 
-    private fun stripBullet(line: String): String {
-        var s = line.trim()
-        if (s.startsWith("- ") || s.startsWith("* ") || s.startsWith("• ")) {
-            s = s.substring(2).trim()
-        } else if (s.startsWith("-") || s.startsWith("*") || s.startsWith("•")) {
-            s = s.substring(1).trim()
+    // A worker label at the very end of a line: "Muse 1",
+    // "Muse 1 (bagian riset)", "Muse 2." or a short renamed label.
+    private const val LABEL_PATTERN =
+        """(?:Muse\s*\d+(?:\s*\([^)]*\))?|[A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z0-9_-]+){0,3})"""
+
+    // "| UNTUK: Muse 2" / "| UNTUK Muse 2" at the end of a line.
+    // The '|' is required for the colon-less form so ordinary
+    // Indonesian "...untuk Muse 1 dan Muse 2" is never a marker.
+    private val PIPE_UNTUK_AT_END = Regex(
+        """(?i)^(.*?)\|\s*(?:\*\*|__)?UNTUK(?:\s*:\s*(?:\*\*|__)?|(?:\*\*|__)?\s*:?\s*)(\*\*|__)?($LABEL_PATTERN)\s*[.,;:]?\s*(\*\*|__)?\s*(?:[—–-]\s*.*)?$"""
+    )
+
+    // "UNTUK: Muse 2" at the end of a line (own line or after
+    // task text). The colon is required here for the same reason.
+    private val COLON_UNTUK_AT_END = Regex(
+        """(?i)^(.*?)(?:^|\s)(?:\*\*|__)?UNTUK(?:\s*:\s*(?:\*\*|__)?|(?:\*\*|__)\s*:)\s*(\*\*|__)?($LABEL_PATTERN)\s*[.,;:]?\s*(\*\*|__)?\s*(?:[—–-]\s*.*)?$"""
+    )
+
+    private val TUGAS_LINE = Regex(
+        """(?i)^(?:#{1,6}\s*)?(?:[-*•+>]\s*)?(?:\*\*|__)?(?:\d+[.)]\s*)?(?:\*\*|__)?TUGAS(?:\s*:\s*(?:\*\*|__)?|(?:\*\*|__)\s*:)\s*(.*)$"""
+    )
+
+    /**
+     * If [text] ends with an UNTUK marker, return the task text
+     * before the marker paired with the target label; else null.
+     * The marker is stripped from the task text. Only a marker at
+     * the very end of the line counts, so code or prose that
+     * merely mentions UNTUK mid-line is left untouched.
+     */
+    // Colon-less UNTUK alone on a line: label restricted to
+    // "Muse <n>" so an ordinary continuation line like
+    // "untuk pacing" can never become a target.
+    private val OWN_LINE_UNTUK = Regex(
+        """(?i)^(?:\|\s*)?(?:\*\*|__)?UNTUK(?:\*\*|__)?\s+(?:\*\*|__)?(Muse\s*\d+(?:\s*\([^)]*\))?)(?:\*\*|__)?\s*[.,;:]?\s*$"""
+    )
+
+    private fun extractUntukMarker(text: String): Pair<String, String>? {
+        val line = text.trim()
+        OWN_LINE_UNTUK.find(line)?.let { match ->
+            val label = match.groupValues[1].trim()
+                .trim('*', '_').trimEnd('.', ',', ';', ':').trim()
+            if (label.isNotEmpty()) return "" to label
         }
-        // A separator line: "| UNTUK: Muse 1" (UNTUK on its own line).
-        if (s.startsWith("|")) s = s.substring(1).trim()
-        return s
+        for (regex in listOf(PIPE_UNTUK_AT_END, COLON_UNTUK_AT_END)) {
+            val match = regex.find(line) ?: continue
+            val prefix = match.groupValues[1].trim().trimEnd('|').trim()
+            val label = match.groupValues[3].trim()
+                .trim('*', '_').trimEnd('.', ',', ';', ':').trim()
+            if (label.isNotEmpty()) return prefix to label
+        }
+        return null
     }
 
     /**
@@ -153,7 +197,12 @@ object BossCourier {
      * Line-based (not a single-line regex) so multi-line task text
      * works: lines after a TUGAS line belong to that task until the
      * next TUGAS line or the end of the reply. UNTUK may sit on the
-     * same line (with or without '|') or on its own following line.
+     * TUGAS line, on its own following line, or at the end of any
+     * continuation line — Gemini's long motion-graphic tasks end
+     * with "...balas dengan link hasilnya. | UNTUK: Muse 2" as the
+     * last sentence of a long paragraph (live bug 2026-12-13: the
+     * old parser only accepted UNTUK on the TUGAS line or alone,
+     * so those tasks had no target and were dropped).
      */
     fun parseTasks(replyText: String): List<CourierTask> {
         if (replyText.isBlank()) return emptyList()
@@ -171,52 +220,55 @@ object BossCourier {
             currentTarget = null
         }
 
-        for (rawLine in replyText.lines()) {
-            val line = stripBullet(rawLine)
-            val tugasMatch = Regex(
-                """(?i)^TUGAS\s*:\s*(.*)$"""
-            ).find(line)
+        fun appendContinuation(text: String) {
+            val builder = currentText ?: return
+            // Preserve line breaks: Gemini puts example code in
+            // the task for Muse 2 to imitate, and flattening it
+            // to one line lets a // comment swallow the rest.
+            val clean = text.trimEnd()
+            if (clean.isBlank()) {
+                if (builder.isNotEmpty()) builder.append("\n")
+                return
+            }
+            if (builder.isNotEmpty() && !builder.endsWith("\n")) {
+                builder.append("\n")
+            }
+            builder.append(clean)
+        }
+
+        for (rawLine in replyText.replace('\u00A0', ' ').lines()) {
+            val line = rawLine.trim()
+            val tugasMatch = TUGAS_LINE.find(line)
             if (tugasMatch != null) {
                 flush()
                 val rest = tugasMatch.groupValues[1].trim()
-                // UNTUK on the same line. Colon-less UNTUK is
-                // only accepted after a '|' ("| UNTUK Muse 1") —
-                // a bare "untuk" inside the task text (e.g.
-                // "Hitung pacing untuk Muse 1 dan Muse 2") must
-                // NOT be mistaken for the target marker.
-                val untukMatch = Regex(
-                    """(?i)(?:\|\s*UNTUK\s*:?\s*|UNTUK\s*:\s*)(.+?)\s*$"""
-                ).find(rest)
-                if (untukMatch != null) {
-                    currentText = StringBuilder(
-                        rest.substring(0, untukMatch.range.first).trim()
-                    )
-                    currentTarget = untukMatch.groupValues[1].trim()
+                val marker = extractUntukMarker(rest)
+                if (marker != null) {
+                    currentText = StringBuilder(marker.first)
+                    currentTarget = marker.second
                 } else {
                     currentText = StringBuilder(rest)
                     currentTarget = null
                 }
                 continue
             }
-            // UNTUK on its own line: the colon stays required
-            // here. A colon-less "UNTUK Muse 2" on its own line
-            // cannot be told apart from an Indonesian continuation
-            // line starting with "untuk" ("untuk 4000, 5000 dan
-            // 6961 pohon"), which must stay part of the task text.
-            // Colon-less UNTUK is accepted after '|' on the same
-            // line (see above) instead.
-            val untukMatch = Regex("""(?i)^UNTUK\s*:\s*(.+?)\s*$""").find(line)
-            if (untukMatch != null && currentText != null) {
-                currentTarget = untukMatch.groupValues[1].trim()
+            if (currentText == null) continue
+            // Once the target is known the task is complete: the
+            // UNTUK marker ends it. Later lines (Gemini closing
+            // prose, an example marker) must neither retarget the
+            // task to another worker nor pollute its text.
+            if (currentTarget != null) continue
+            // Continuation line: it may END with the UNTUK marker
+            // (own line, "| UNTUK: Muse 1", or the last sentence
+            // of a long paragraph). Strip the marker, keep the
+            // text before it as part of the task.
+            val marker = extractUntukMarker(line)
+            if (marker != null) {
+                appendContinuation(marker.first)
+                currentTarget = marker.second
                 continue
             }
-            // Continuation line of the current task (multi-line task text).
-            if (currentText != null) {
-                if (line.isNotBlank()) {
-                    if (currentText!!.isNotEmpty()) currentText!!.append(' ')
-                    currentText!!.append(line.trim())
-                }
-            }
+            appendContinuation(rawLine.replace('\u00A0', ' '))
         }
         flush()
         return tasks

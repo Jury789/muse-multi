@@ -87,6 +87,10 @@ fun WebViewWorkspaceScreen(
     webViewFactory: (Context, MuseAccount, (Int) -> Unit) -> WebView,
     onBackToAccounts: () -> Unit,
     onSwitchAccount: (MuseAccount) -> Unit,
+    // True while the Boss courier/instruction drives a WebView:
+    // Back must not navigate the worker page away mid-run.
+    navigationLocked: Boolean = false,
+    onNavigationLocked: () -> Unit = {},
     onSyncUsage: (WebView) -> Unit,
     onWebAction: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -113,9 +117,14 @@ fun WebViewWorkspaceScreen(
     }
     var floatingBarSize by remember { mutableStateOf(IntSize.Zero) }
 
+    val latestNavigationLocked by rememberUpdatedState(navigationLocked)
+    val latestOnNavigationLocked by rememberUpdatedState(onNavigationLocked)
+
     BackHandler {
         val webView = currentWebView
-        if (webView != null && webView.canGoBack()) {
+        if (latestNavigationLocked) {
+            latestOnNavigationLocked()
+        } else if (webView != null && webView.canGoBack()) {
             webView.goBack()
         } else {
             latestOnBackToAccounts()
@@ -228,8 +237,14 @@ fun WebViewWorkspaceScreen(
                             onSyncUsage = {
                                 currentWebView?.let { latestOnSyncUsage(it) }
                             },
-                            onWebAction = { testId -> latestOnWebAction(testId) },
-                            onReload = { currentWebView?.reload() },
+                            onWebAction = { testId ->
+                                if (latestNavigationLocked) latestOnNavigationLocked()
+                                else latestOnWebAction(testId)
+                            },
+                            onReload = {
+                                if (latestNavigationLocked) latestOnNavigationLocked()
+                                else currentWebView?.reload()
+                            },
                             onCollapse = { quickBarExpanded = false },
                             onDrag = updatePosition,
                             onDragEnd = persistPosition

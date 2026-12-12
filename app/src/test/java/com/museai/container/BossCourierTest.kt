@@ -1,6 +1,7 @@
 package com.museai.container
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -98,6 +99,95 @@ class BossCourierTest {
         val a = CourierTask("Hitung pacing", "Muse 1")
         val b = CourierTask("Hitung pacing", "Muse 1 (bagian riset)")
         assertEquals(BossCourier.taskKey(a), BossCourier.taskKey(b))
+    }
+
+    @Test
+    fun `reply fingerprint ignores case and whitespace runs`() {
+        val a = BossCourier.replyFingerprint(
+            "TUGAS: Riset pasar | UNTUK: Muse 1\nTUGAS: Buat timeline | UNTUK: Muse 2"
+        )
+        val b = BossCourier.replyFingerprint(
+            "  tugas:   riset   pasar | untuk: muse 1   tugas: buat timeline | untuk: muse 2  "
+        )
+        assertEquals(a, b)
+        assertEquals(64, a.length)
+    }
+
+    @Test
+    fun `dismissed reply never queues again but a new reply does`() {
+        val clearedReply =
+            "TUGAS: Riset pasar | UNTUK: Muse 1\nTUGAS: Buat timeline | UNTUK: Muse 2"
+        val dismissed = listOf(BossCourier.replyFingerprint(clearedReply))
+
+        // Same pre-existing reply re-emitted after a restart.
+        assertFalse(
+            BossCourier.shouldQueueReply(
+                BossCourier.replyFingerprint(clearedReply), dismissed
+            )
+        )
+
+        // A genuinely new reply republishing the identical task
+        // text has a different fingerprint and queues normally.
+        val newReply = "Siap, ini pembagian barunya.\n" +
+            "TUGAS: Riset pasar | UNTUK: Muse 1"
+        assertTrue(
+            BossCourier.shouldQueueReply(
+                BossCourier.replyFingerprint(newReply), dismissed
+            )
+        )
+        assertEquals(
+            BossCourier.taskKey(BossCourier.parseTasks(clearedReply)[0]),
+            BossCourier.taskKey(BossCourier.parseTasks(newReply)[0])
+        )
+    }
+
+    @Test
+    fun `identical new reply at a higher reply count queues again`() {
+        // QC M2: Gemini re-issuing the exact same TUGAS-only reply
+        // later in the same chat must not be blocked forever; its
+        // response-node count is higher than the cleared reply's.
+        val reply =
+            "TUGAS: Riset pasar | UNTUK: Muse 1\nTUGAS: Buat timeline | UNTUK: Muse 2"
+        val dismissed = listOf(BossCourier.replyFingerprint(reply, replyCount = 3))
+        assertFalse(
+            BossCourier.shouldQueueReply(
+                BossCourier.replyFingerprint(reply, replyCount = 3), dismissed
+            )
+        )
+        assertTrue(
+            BossCourier.shouldQueueReply(
+                BossCourier.replyFingerprint(reply, replyCount = 4), dismissed
+            )
+        )
+    }
+
+    @Test
+    fun `mergeDismissedFingerprints dedupes and caps oldest first`() {
+        val existing = (1..50).map { "fp$it" }
+        val merged = BossCourier.mergeDismissedFingerprints(
+            existing = existing,
+            newlyDismissed = listOf("fp50", "fp51", "fp52")
+        )
+        assertEquals(BossCourier.MAX_DISMISSED_REPLY_FINGERPRINTS, merged.size)
+        assertEquals("fp3", merged.first())
+        assertEquals("fp52", merged.last())
+        assertEquals(merged.distinct(), merged)
+        assertEquals(
+            listOf("fp1"),
+            BossCourier.mergeDismissedFingerprints(
+                existing = listOf("", "fp1"),
+                newlyDismissed = listOf(" ", "fp1")
+            )
+        )
+        // Re-dismissing refreshes recency: fp1 moves to the end
+        // instead of being the first evicted at the cap.
+        val refreshed = BossCourier.mergeDismissedFingerprints(
+            existing = existing,
+            newlyDismissed = listOf("fp1")
+        )
+        assertEquals("fp2", refreshed.first())
+        assertEquals("fp1", refreshed.last())
+        assertEquals(50, refreshed.size)
     }
 
     @Test

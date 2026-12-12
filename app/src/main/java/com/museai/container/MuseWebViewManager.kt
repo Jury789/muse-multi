@@ -39,7 +39,7 @@ class MuseWebViewManager {
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
     // Tahap 1 — Boss: full Gemini reply text (not the 140-char preview).
-    private val bossReplyCallbacks = mutableMapOf<String, (String) -> Unit>()
+    private val bossReplyCallbacks = mutableMapOf<String, (String, Int) -> Unit>()
 
     fun setAccountEventCallbacks(
         accountId: String,
@@ -49,7 +49,7 @@ class MuseWebViewManager {
         onApprovalsUpdated: (Int) -> Unit,
         onScheduledTasksUpdated: (List<String>) -> Unit,
         // Tahap 1 — Boss only; ignored for Muse workers.
-        onBossReplyFull: (String) -> Unit = {}
+        onBossReplyFull: (String, Int) -> Unit = { _, _ -> }
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
@@ -59,8 +59,23 @@ class MuseWebViewManager {
         bossReplyCallbacks[accountId] = onBossReplyFull
     }
 
+    /**
+     * Heat fix (1.3.2-bos) QC M1: pauseTimers() is global and is
+     * applied at home/background, so every JS entry point the
+     * courier/instruction flow uses must wake timers synchronously
+     * BEFORE evaluating script — the recomposition/post resume
+     * paths alone race with waitForComposerReady/sendPrompt.
+     */
+    private fun ensureWebViewAwake(webView: WebView) {
+        runCatching {
+            webView.resumeTimers()
+            webView.onResume()
+        }
+    }
+
     fun triggerWebAction(accountId: String, testId: String): Boolean {
         val webView = cachedWebViews[accountId] ?: return false
+        ensureWebViewAwake(webView)
         val safeId = JSONObject.quote(testId)
         webView.post {
             webView.evaluateJavascript(
@@ -99,6 +114,7 @@ class MuseWebViewManager {
             onResult("NO_WEBVIEW")
             return
         }
+        ensureWebViewAwake(webView)
         val promptJson = JSONObject.quote(text)
         val js = if (isBoss) GEMINI_SEND_JS.replace("__PROMPT_JSON__", promptJson)
         else MUSE_SEND_JS.replace("__PROMPT_JSON__", promptJson)
@@ -123,6 +139,7 @@ class MuseWebViewManager {
             onResult("")
             return
         }
+        ensureWebViewAwake(webView)
         val js = if (isBoss) GEMINI_LAST_REPLY_JS else MUSE_LAST_REPLY_JS
         webView.post {
             webView.evaluateJavascript(js) { raw ->
@@ -148,6 +165,7 @@ class MuseWebViewManager {
             onResult(true)
             return
         }
+        ensureWebViewAwake(webView)
         val js = if (isBoss) GEMINI_IS_GENERATING_JS else MUSE_IS_GENERATING_JS
         webView.post {
             webView.evaluateJavascript(js) { raw ->
@@ -177,6 +195,7 @@ class MuseWebViewManager {
             onResult(false)
             return
         }
+        ensureWebViewAwake(webView)
         val js = if (isBoss) GEMINI_COMPOSER_READY_JS else MUSE_COMPOSER_READY_JS
         webView.post {
             webView.evaluateJavascript(js) { raw ->
@@ -445,6 +464,20 @@ class MuseWebViewManager {
 
     fun pauseAllWebViews() {
         pauseOtherWebViews(exceptId = null)
+        // Heat fix (1.3.2-bos): also pause JS timers so the three
+        // warm pages (Gemini + 2 Muse) truly rest at home / in the
+        // background instead of running their observers and page
+        // timers. pauseTimers() is GLOBAL for all WebViews, so it
+        // is only safe here where nothing is active; every resume
+        // path calls resumeTimers() again (openAccount and the
+        // attach listener synchronously, plus ensureWebViewAwake
+        // at the top of sendPrompt / readLastReplyText /
+        // isGenerating / isComposerReady), so opening an account
+        // or running the courier wakes timers before any JS the
+        // courier depends on.
+        cachedWebViews.values.firstOrNull()?.let { webView ->
+            runCatching { webView.pauseTimers() }
+        }
     }
 
     fun resumeActiveWebView(accountId: String) {
@@ -534,6 +567,7 @@ class MuseWebViewManager {
     }
 
     fun scanUsageNow(webView: WebView) {
+        ensureWebViewAwake(webView)
         webView.evaluateJavascript(USAGE_OBSERVER_JS) {
             webView.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(true)", null)
         }
@@ -611,10 +645,10 @@ class MuseWebViewManager {
 
         /** Tahap 1 — Boss: full Gemini reply text, called by GEMINI_OBSERVER_JS. */
         @JavascriptInterface
-        fun onBossReplyFull(fullText: String) {
+        fun onBossReplyFull(fullText: String, replyCount: Int) {
             val clean = fullText.trim()
             if (clean.isEmpty()) return
-            postToWebView { bossReplyCallbacks[accountId]?.invoke(clean) }
+            postToWebView { bossReplyCallbacks[accountId]?.invoke(clean, replyCount) }
         }
 
         @JavascriptInterface
@@ -780,8 +814,10 @@ class MuseWebViewManager {
          * the "last seen" text, so a reply that finished within
          * 2.5s is still emitted (once) when the page settles, and a
          * pre-existing TUGAS reply is emitted when the Boss WebView
-         * opens. The last-text guard prevents re-emitting the same
-         * reply repeatedly. It never sends anything and never
+         * opens. The last-key guard (text + response-node count)
+         * prevents re-emitting the same reply repeatedly while
+         * still emitting a new reply with identical text. It
+         * never sends anything and never
          * forwards casual chat.
          */
         private val GEMINI_OBSERVER_JS = """
@@ -789,39 +825,52 @@ class MuseWebViewManager {
               if (!location.hostname || location.hostname.indexOf('gemini.google.com') === -1) return;
               if (window.__geminiBossObserverInstalled) return;
               window.__geminiBossObserverInstalled = true;
-              window.__geminiBossLastText = '';
+              window.__geminiBossLastKey = '';
               window.__geminiBossSettled = false;
               var timer = null;
-              function lastReplyText() {
-                try {
-                  var nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
-                  if (!nodes.length) return '';
-                  var last = nodes[nodes.length - 1];
-                  return last && last.innerText ? last.innerText.trim() : '';
-                } catch (e) { return ''; }
-              }
               function maybeEmit() {
                 if (!window.__geminiBossSettled) return;
-                var text = lastReplyText();
-                if (!text || text === window.__geminiBossLastText) return;
-                window.__geminiBossLastText = text;
+                var nodes;
+                try {
+                  nodes = document.querySelectorAll('model-response, .model-response-text, message-content');
+                } catch (e) { return; }
+                if (!nodes.length) return;
+                var last = nodes[nodes.length - 1];
+                var text = last && last.innerText ? last.innerText.trim() : '';
+                if (!text) return;
+                // Key includes the response-node count so a NEW
+                // reply with identical text still emits (its
+                // count is higher), while re-emitting the same
+                // pre-existing reply after a restart does not
+                // queue twice — the app also checks the persisted
+                // dismissed fingerprint for that case.
+                var key = nodes.length + '\n' + text;
+                if (key === window.__geminiBossLastKey) return;
+                window.__geminiBossLastKey = key;
                 if (window.MuseContainerBridge && window.MuseContainerBridge.onBossReplyFull) {
-                  window.MuseContainerBridge.onBossReplyFull(text);
+                  window.MuseContainerBridge.onBossReplyFull(text, nodes.length);
                 }
               }
               function attachObserver() {
-                if (!document.body) return;
-                // Re-attach if the page replaced document.body (SPA
-                // navigation): the old observer watches a detached node.
-                if (window.__geminiBossObserverTarget === document.body && window.__geminiBossObserver) return;
+                // Heat fix (1.3.2-bos): observe the document
+                // itself, not body. Body/html replacements are
+                // childList mutations under the document, so this
+                // observer survives SPA swaps by itself and the
+                // old 2s setInterval re-attach wake-up is gone.
+                // Emitting still happens only via the debounced
+                // path (1.5s of quiet) and the 2.5s settle emit
+                // below — never mid-stream.
+                var target = document;
+                if (!target) return;
+                if (window.__geminiBossObserverTarget === target && window.__geminiBossObserver) return;
                 if (window.__geminiBossObserver) { try { window.__geminiBossObserver.disconnect(); } catch (e) {} }
                 var observer = new MutationObserver(function() {
                   if (timer) clearTimeout(timer);
                   timer = setTimeout(maybeEmit, 1500);
                 });
-                observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+                observer.observe(target, { childList: true, subtree: true, characterData: true });
                 window.__geminiBossObserver = observer;
-                window.__geminiBossObserverTarget = document.body;
+                window.__geminiBossObserverTarget = target;
               }
               setTimeout(function() {
                 window.__geminiBossSettled = true;
@@ -831,14 +880,6 @@ class MuseWebViewManager {
                 maybeEmit();
               }, 2500);
               attachObserver();
-              // QC round 2 N3: the 2s interval must ONLY re-attach
-              // the observer (e.g. after the SPA replaced
-              // document.body). It must NOT call maybeEmit(): a
-              // mid-stream reply would be emitted as a finished
-              // reply. Emitting happens only via the debounced
-              // MutationObserver path (1.5s of quiet) and the 2.5s
-              // settle emit above.
-              setInterval(function() { attachObserver(); }, 2000);
             })();
         """.trimIndent()
 
@@ -1121,12 +1162,25 @@ class MuseWebViewManager {
               if (!window.__museUsageObserverInstalled) {
                 window.__museUsageObserverInstalled = true;
                 var timer = null;
+                var pendingSince = 0;
                 var observer = new MutationObserver(function() {
+                  // Heat fix (1.3.2-bos): 2s debounce, not 500ms,
+                  // with a 6s max wait so constant mutations
+                  // cannot starve the quota scan forever.
+                  // extractDomUsage() reads the whole page's
+                  // innerText; quota does not need sub-second
+                  // freshness, and the fetch hook above already
+                  // emits quota from real network responses.
+                  var now = Date.now();
+                  if (!pendingSince) pendingSince = now;
                   if (timer) clearTimeout(timer);
+                  var wait = Math.min(2000, Math.max(0, 6000 - (now - pendingSince)));
                   timer = setTimeout(function() {
+                    timer = null;
+                    pendingSince = 0;
                     var domParsed = extractDomUsage();
                     if (domParsed) emitQuota(domParsed, false);
-                  }, 500);
+                  }, wait);
                 });
                 if (document.body) {
                   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -1236,13 +1290,23 @@ class MuseWebViewManager {
                 }, 2500);
 
                 var extTimer = null;
+                var extPendingSince = 0;
                 var extObserver = new MutationObserver(function() {
+                  // Heat fix (1.3.2-bos): 1.5s debounce, not
+                  // 600ms, with a 5s max wait so identity /
+                  // approvals / incoming detection cannot be
+                  // starved by constant mutations.
+                  var now = Date.now();
+                  if (!extPendingSince) extPendingSince = now;
                   if (extTimer) clearTimeout(extTimer);
+                  var wait = Math.min(1500, Math.max(0, 5000 - (now - extPendingSince)));
                   extTimer = setTimeout(function() {
+                    extTimer = null;
+                    extPendingSince = 0;
                     detectIdentity();
                     detectPanelState();
                     detectIncomingAssistant();
-                  }, 600);
+                  }, wait);
                 });
                 if (document.body) {
                   extObserver.observe(document.body, { childList: true, subtree: true, characterData: true });

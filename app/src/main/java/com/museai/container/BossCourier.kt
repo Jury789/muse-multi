@@ -1,5 +1,7 @@
 package com.museai.container
 
+import java.security.MessageDigest
+
 /**
  * Tahap 2 — Boss courier: pure parsing / summary logic, no Android
  * dependencies, so it can be reasoned about (and unit-tested) without
@@ -70,6 +72,66 @@ object BossCourier {
     /** Stable key for dedupe / "already run" guard: normalised text + label. */
     fun taskKey(task: CourierTask): String =
         normalizeTaskText(task.taskText) + "|" + normalizeLabel(task.targetLabel)
+
+    /**
+     * How many dismissed Boss-reply fingerprints are remembered.
+     * Bounded so the persisted list cannot grow forever; the oldest
+     * dismissal is forgotten first (re-opening a very old Gemini
+     * chat whose dismissal was evicted could re-queue its tasks).
+     */
+    const val MAX_DISMISSED_REPLY_FINGERPRINTS = 50
+
+    /**
+     * Fingerprint of one whole Boss (Gemini) reply: SHA-256 hex of
+     * the reply with case folded and every whitespace run collapsed
+     * to one space, plus [replyCount] — how many model-response
+     * nodes the page held when this reply was emitted. The Gemini
+     * observer re-emits the pre-existing last reply when the Boss
+     * WebView opens, so "Hapus antrean" remembers the fingerprint
+     * of the reply whose tasks were cleared; that exact reply
+     * (same text, same position in the chat) never queues again,
+     * even after an app restart. A genuinely new reply queues
+     * normally: different text changes the hash, and even a new
+     * reply whose text is identical to the cleared one sits at a
+     * higher [replyCount], so its fingerprint differs.
+     * Residual: an identical first reply in a brand-new Gemini
+     * chat can share text AND count with a cleared reply from
+     * another chat, and a page that lazy-loads older responses
+     * could report a different count for the same reply.
+     */
+    fun replyFingerprint(replyText: String, replyCount: Int = 0): String {
+        val normalised = replyText.trim().lowercase()
+            .replace("\\s+".toRegex(), " ") + "\n#count=" + replyCount
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalised.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** True when this reply was not dismissed via "Hapus antrean". */
+    fun shouldQueueReply(
+        fingerprint: String,
+        dismissedFingerprints: Collection<String>
+    ): Boolean = fingerprint !in dismissedFingerprints
+
+    /**
+     * Merge newly dismissed fingerprints into the remembered list:
+     * de-duplicated, oldest first, capped at [max] entries (the
+     * oldest dismissals fall off first).
+     */
+    fun mergeDismissedFingerprints(
+        existing: List<String>,
+        newlyDismissed: Collection<String>,
+        max: Int = MAX_DISMISSED_REPLY_FINGERPRINTS
+    ): List<String> {
+        val combined = (existing + newlyDismissed)
+            .filter { it.isNotBlank() }
+        // Keep the LAST occurrence so re-dismissing an old reply
+        // refreshes its recency instead of letting it be evicted.
+        val merged = combined.filterIndexed { index, fingerprint ->
+            combined.lastIndexOf(fingerprint) == index
+        }
+        return if (merged.size <= max) merged else merged.takeLast(max)
+    }
 
     private fun stripBullet(line: String): String {
         var s = line.trim()

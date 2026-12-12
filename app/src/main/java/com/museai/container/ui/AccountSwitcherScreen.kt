@@ -1,11 +1,6 @@
 package com.museai.container.ui
 
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -95,6 +90,7 @@ fun AccountSwitcherScreen(
     onOpenAccount: (MuseAccount) -> Unit,
     onRunBossCourier: () -> Unit = {},
     onRunBossCourierRerun: () -> Unit = {},
+    onClearBossPendingTasks: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
     onAddAccountClick: () -> Unit,
     onRenameAccount: (MuseAccount, String) -> Unit,
@@ -131,6 +127,7 @@ fun AccountSwitcherScreen(
                         onOpenAccount = onOpenAccount,
                         onRunBossCourier = onRunBossCourier,
                         onRunBossCourierRerun = onRunBossCourierRerun,
+                        onClearBossPendingTasks = onClearBossPendingTasks,
                         onSendBossInstruction = onSendBossInstruction,
                         onAddAccountClick = onAddAccountClick,
                         onRename = { renamingAccount = it },
@@ -285,6 +282,7 @@ private fun AccountsPage(
     onOpenAccount: (MuseAccount) -> Unit,
     onRunBossCourier: () -> Unit = {},
     onRunBossCourierRerun: () -> Unit = {},
+    onClearBossPendingTasks: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
     onAddAccountClick: () -> Unit,
     onRename: (MuseAccount) -> Unit,
@@ -297,6 +295,8 @@ private fun AccountsPage(
     val activeCount = remember(workers) { workers.count { it.status == AccountStatus.ACTIVE } }
     val newCount = remember(workers) { workers.count { it.status == AccountStatus.NEW } }
     val maxOpens = remember(workers) { workers.maxOfOrNull { it.openCount }?.coerceAtLeast(1) ?: 1 }
+
+    var showClearBossQueueDialog by remember { mutableStateOf(false) }
 
     val filteredAccounts = remember(workers, selectedFilter) {
         when (selectedFilter) {
@@ -393,6 +393,36 @@ private fun AccountsPage(
                             )
                         }
                     }
+                    if (bossPendingTaskCount > 0 && !courierRunning) {
+                        Surface(
+                            onClick = { showClearBossQueueDialog = true },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MuseColors.SurfaceWhite,
+                            border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = MuseColors.DangerRed,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Hapus antrean ($bossPendingTaskCount)",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = MuseColors.DangerRed,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -435,6 +465,22 @@ private fun AccountsPage(
                         style = MaterialTheme.typography.bodySmall,
                         color = MuseColors.TextSecondary
                     )
+                    if (showClearBossQueueDialog) {
+                        ConfirmActionDialog(
+                            title = "Hapus antrean Bos?",
+                            message = "$bossPendingTaskCount tugas yang belum dijalankan akan " +
+                                "dihapus dari antrean dan tidak akan masuk lagi dari " +
+                                "balasan Gemini yang sama. Tugas yang sudah selesai " +
+                                "tidak ikut terhapus.",
+                            confirmLabel = "Hapus antrean",
+                            isDestructive = true,
+                            onDismiss = { showClearBossQueueDialog = false },
+                            onConfirm = {
+                                onClearBossPendingTasks()
+                                showClearBossQueueDialog = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -622,16 +668,10 @@ internal fun MonitorHeaderBlock(
     telemetry: HomeTelemetry,
     onRefresh: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "live_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1000, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse_alpha"
-    )
+    // Heat fix (1.3.2-bos): the LIVE dot used to pulse forever via
+    // an infinite transition, keeping the home screen recomposing
+    // and redrawing non-stop. Static dot, same look at rest.
+    val pulseAlpha = 1f
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(

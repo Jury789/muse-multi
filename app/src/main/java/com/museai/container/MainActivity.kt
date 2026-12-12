@@ -2,6 +2,7 @@ package com.museai.container
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -47,6 +48,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
+// "Hapus antrean" persistence: fingerprints of Boss replies whose
+// queued tasks Ambri cleared, so the observer re-emitting the same
+// pre-existing Gemini reply after a restart cannot re-queue them.
+private const val BOSS_COURIER_PREFS = "boss_courier"
+private const val KEY_DISMISSED_BOSS_REPLIES = "dismissed_reply_fingerprints"
+
 class MainActivity : ComponentActivity() {
     private lateinit var accountRepository: AccountRepository
     private lateinit var telemetryCollector: TelemetryCollector
@@ -88,25 +95,36 @@ class MainActivity : ComponentActivity() {
     // stay warm (Boss + 2 workers fits exactly). Each worker is opened
     // in the foreground in turn, so Ambri watches it work and can
     // intervene; the run then returns to the Boss and sends the summary.
-    private var bossLastReplyText by mutableStateOf("")
+    private var bossLastReplyKey by mutableStateOf("")
     private var bossPendingTasks by mutableStateOf<List<CourierTask>>(emptyList())
     // Tasks already run in a completed (summary-sent) courier run.
     // A new Gemini reply repeating one of these is NOT re-run unless
     // Ambri explicitly taps "Jalankan ulang semua".
     private var bossCompletedTasks by mutableStateOf<List<CourierTask>>(emptyList())
+    // Fingerprints of the Boss replies that contributed the tasks
+    // currently pending. "Hapus antrean" persists these as dismissed
+    // so the same replies cannot re-queue after a restart. A reply
+    // counts as a source when any of its tasks is pending, including
+    // a repeat reply whose tasks were de-duplicated away.
+    private val bossPendingReplyFingerprints = linkedSetOf<String>()
+    // Persisted dismissed reply fingerprints (oldest first, capped
+    // in BossCourier.mergeDismissedFingerprints).
+    private var dismissedBossReplyFingerprints: List<String> = emptyList()
     private var courierJob: Job? = null
     private var courierRunning by mutableStateOf(false)
     private var bossInstructionSent = false
-    private var bossInstructionInFlight = false
+    private var bossInstructionInFlight by mutableStateOf(false)
+    private var bossInstructionJob: Job? = null
     private var isAppForeground = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        enableHighRefreshRate()
+        capRefreshRateAt60()
         configureSystemBars(isHome = true)
 
         accountRepository = AccountRepository(this)
+        dismissedBossReplyFingerprints = loadDismissedBossReplyFingerprints()
         telemetryCollector = TelemetryCollector(this)
         accounts = accountRepository.loadAccounts()
         dailyActivity = accountRepository.loadRecentDailyActivity()
@@ -133,7 +151,11 @@ class MainActivity : ComponentActivity() {
                         refreshTelemetry(probeNetwork = telemetry.museOnline == null, checkCookies = true)
                         if (isTelemetryTab) {
                             while (activeAccountId == null && selectedHomeTab != HomeTab.ACCOUNTS) {
-                                delay(5000L)
+                                // 15s, not 5s: telemetry is a
+                                // glanceable status, and polling
+                                // it 12x/minute keeps the CPU
+                                // (and the phone) warm for nothing.
+                                delay(15000L)
                                 refreshTelemetry(probeNetwork = false, checkCookies = false)
                             }
                         }
@@ -156,16 +178,17 @@ class MainActivity : ComponentActivity() {
                         onHomeTabSelected = { selectedHomeTab = it },
                         onFilterSelected = { selectedFilter = it },
                         onRefreshTelemetry = { refreshTelemetry(probeNetwork = true, checkCookies = true) },
-                        onOpenAccount = { target -> openAccount(target) },
+                        onOpenAccount = { target -> if (!bossBusyToast()) openAccount(target) },
                         onRunBossCourier = { startBossCourierRun(rerunCompleted = false) },
                         onRunBossCourierRerun = { startBossCourierRun(rerunCompleted = true) },
+                        onClearBossPendingTasks = { clearBossPendingTasks() },
                         onSendBossInstruction = { sendBossInstruction(manual = true) },
-                        onAddAccountClick = { showAddSheet = true },
+                        onAddAccountClick = { if (!bossBusyToast()) showAddSheet = true },
                         onRenameAccount = { target, newLabel -> renameAccount(target, newLabel) },
-                        onResetSession = { target -> resetAccountSession(target) },
-                        onDeleteAccount = { target -> deleteAccount(target) },
-                        onCloseWarmTab = { target -> closeWarmTab(target) },
-                        onCloseAllWarmTabs = { closeAllWarmTabs() }
+                        onResetSession = { target -> if (!bossBusyToast()) resetAccountSession(target) },
+                        onDeleteAccount = { target -> if (!bossBusyToast()) deleteAccount(target) },
+                        onCloseWarmTab = { target -> if (!bossBusyToast()) closeWarmTab(target) },
+                        onCloseAllWarmTabs = { if (!bossBusyToast()) closeAllWarmTabs() }
                     )
 
                     if (showAddSheet) {
@@ -212,7 +235,7 @@ class MainActivity : ComponentActivity() {
                                 onScheduledTasksUpdated = { tasks ->
                                     updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
                                 },
-                                onBossReplyFull = { fullText ->
+                                onBossReplyFull = { fullText, replyCount ->
                                     // Tahap 2 — Boss only. Accumulate the
                                     // TUGAS lines in the reply; never
                                     // replace the pending list (a casual
@@ -221,26 +244,60 @@ class MainActivity : ComponentActivity() {
                                     // never re-queue a task that already
                                     // ran in a completed run.
                                     if (account.isBoss) {
-                                        if (fullText != bossLastReplyText) {
-                                            bossLastReplyText = fullText
-                                            val parsed = BossCourier.parseTasks(fullText)
-                                            val existingKeys = bossPendingTasks
-                                                .map { BossCourier.taskKey(it) }.toSet()
-                                            val completedKeys = bossCompletedTasks
-                                                .map { BossCourier.taskKey(it) }.toSet()
-                                            // QC round 2 N6: dedupe
-                                            // WITHIN the parsed list
-                                            // too — two identical
-                                            // TUGAS lines in one reply
-                                            // used to both queue.
-                                            val fresh = parsed
-                                                .distinctBy { BossCourier.taskKey(it) }
-                                                .filter {
-                                                    BossCourier.taskKey(it) !in existingKeys &&
-                                                        BossCourier.taskKey(it) !in completedKeys
+                                        val replyKey = BossCourier.replyFingerprint(
+                                            fullText, replyCount
+                                        )
+                                        if (replyKey != bossLastReplyKey) {
+                                            bossLastReplyKey = replyKey
+                                            // "Hapus antrean": a reply
+                                            // Ambri already cleared
+                                            // never queues again, even
+                                            // when the observer
+                                            // re-emits it after a
+                                            // restart. A new reply has
+                                            // a new fingerprint and
+                                            // queues normally.
+                                            val fingerprint = replyKey
+                                            if (BossCourier.shouldQueueReply(
+                                                    fingerprint,
+                                                    dismissedBossReplyFingerprints
+                                                )
+                                            ) {
+                                                val parsed = BossCourier.parseTasks(fullText)
+                                                val existingKeys = bossPendingTasks
+                                                    .map { BossCourier.taskKey(it) }.toSet()
+                                                val completedKeys = bossCompletedTasks
+                                                    .map { BossCourier.taskKey(it) }.toSet()
+                                                // QC round 2 N6: dedupe
+                                                // WITHIN the parsed list
+                                                // too — two identical
+                                                // TUGAS lines in one reply
+                                                // used to both queue.
+                                                val fresh = parsed
+                                                    .distinctBy { BossCourier.taskKey(it) }
+                                                    .filter {
+                                                        BossCourier.taskKey(it) !in existingKeys &&
+                                                            BossCourier.taskKey(it) !in completedKeys
+                                                    }
+                                                if (fresh.isNotEmpty()) {
+                                                    bossPendingTasks = bossPendingTasks + fresh
                                                 }
-                                            if (fresh.isNotEmpty()) {
-                                                bossPendingTasks = bossPendingTasks + fresh
+                                                // Remember this reply as
+                                                // a source of the pending
+                                                // queue when any of its
+                                                // tasks is pending now —
+                                                // including a repeat reply
+                                                // whose tasks de-duplicated
+                                                // away, so clearing the
+                                                // queue also dismisses it.
+                                                val pendingKeys = bossPendingTasks
+                                                    .map { BossCourier.taskKey(it) }.toSet()
+                                                if (parsed.any {
+                                                        BossCourier.taskKey(it) in pendingKeys
+                                                    }
+                                                ) {
+                                                    bossPendingReplyFingerprints += fingerprint
+                                                }
                                             }
                                         }
                                     }
@@ -272,7 +329,11 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onBackToAccounts = { returnToHome() },
-                        onSwitchAccount = { nextAccount -> openAccount(nextAccount) },
+                        onSwitchAccount = { nextAccount ->
+                            if (!bossBusyToast()) openAccount(nextAccount)
+                        },
+                        navigationLocked = courierRunning || bossInstructionInFlight,
+                        onNavigationLocked = { bossBusyToast() },
                         onSyncUsage = { webView ->
                             // Tahap 1 — Boss: quota sync is a muse.ai
                             // feature; Gemini has no equivalent here.
@@ -317,6 +378,10 @@ class MainActivity : ComponentActivity() {
         // run's finally block keeps the pending tasks and reports
         // the run as paused/interrupted.
         if (courierRunning) courierJob?.cancel()
+        // Same for the Boss instruction send: without this its
+        // composer polling would wake the global JS timers again
+        // and could send while the app is in the background.
+        if (bossInstructionInFlight) bossInstructionJob?.cancel()
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
         webViewManager.pauseAllWebViews()
@@ -353,8 +418,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Heat fix (1.3.2-bos): this used to force the display's highest
+     * refresh-rate mode (e.g. 120Hz) for the whole session. Three
+     * warm WebViews compositing at 120Hz is a steady GPU/CPU load
+     * and Ambri's phone felt hot. Cap at 60Hz instead: pick the
+     * fastest same-resolution mode that is still <= ~60Hz, or the
+     * slowest same-resolution mode when every mode is above 60Hz.
+     */
     @Suppress("DEPRECATION")
-    private fun enableHighRefreshRate() {
+    private fun capRefreshRateAt60() {
         runCatching {
             val currentDisplay: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 display ?: windowManager.defaultDisplay
@@ -363,18 +436,21 @@ class MainActivity : ComponentActivity() {
             } ?: return
 
             val currentMode = currentDisplay.mode ?: return
-            val bestMode = currentDisplay.supportedModes
-                .filter {
-                    it.physicalWidth == currentMode.physicalWidth &&
-                        it.physicalHeight == currentMode.physicalHeight
-                }
+            val sameResolution = currentDisplay.supportedModes.filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            val cappedMode = sameResolution
+                .filter { it.refreshRate <= 60.5f }
                 .maxByOrNull { it.refreshRate }
+                ?: sameResolution.minByOrNull { it.refreshRate }
                 ?: return
 
-            if (bestMode.modeId != currentMode.modeId) {
-                window.attributes = window.attributes.apply {
-                    preferredDisplayModeId = bestMode.modeId
-                }
+            // Always pin the capped mode, even when the current
+            // mode is already <=60Hz, so adaptive refresh cannot
+            // raise it back to 90/120Hz mid-session.
+            window.attributes = window.attributes.apply {
+                preferredDisplayModeId = cappedMode.modeId
             }
         }
     }
@@ -399,12 +475,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * True (with a toast) while the courier or the Boss instruction
+     * send is driving a WebView. Manual navigation away — home,
+     * account switch, notification tap, Back — is refused then, so
+     * nothing pauses/evicts the WebView mid-run. The courier's own
+     * openAccount(silent = true) calls do not pass through here.
+     */
+    private fun bossBusyToast(): Boolean {
+        if (!courierRunning && !bossInstructionInFlight) return false
+        Toast.makeText(
+            this,
+            "Kurir Bos sedang berjalan — tunggu sampai selesai dulu.",
+            Toast.LENGTH_SHORT
+        ).show()
+        return true
+    }
+
     private fun returnToHome() {
+        // Heat fix (1.3.2-bos) QC M3: going home pauses all
+        // WebViews + global JS timers. While the courier (or the
+        // Boss instruction send) is driving a WebView, that would
+        // freeze the worker's streaming reply mid-run, so stay on
+        // the account screen until it finishes. Backgrounding the
+        // app still cancels the courier explicitly in onPause.
+        if (bossBusyToast()) return
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
         webViewManager.pauseAllWebViews()
         activeAccountId = null
-        refreshTelemetry(probeNetwork = true, checkCookies = true)
+        // No network probe on every return home (heat/battery);
+        // the home LaunchedEffect already refreshes local
+        // telemetry, and the manual refresh button still probes.
+        refreshTelemetry(probeNetwork = false, checkCookies = true)
     }
 
     private fun flushActiveSessionDuration() {
@@ -462,6 +565,11 @@ class MainActivity : ComponentActivity() {
             dailyActivity = accountRepository.loadRecentDailyActivity()
         }
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
+        // Wake a cached WebView synchronously (timers were paused
+        // globally at home/background) instead of waiting for
+        // recomposition; no-op when the view is not warm yet, the
+        // attach listener resumes it then.
+        webViewManager.resumeActiveWebView(account.id)
         activeAccountId = account.id
         // Tahap 1 — Boss preset instruction, auto-sent once on first
         // Boss open, only if the Boss chat is empty, and never while
@@ -524,9 +632,10 @@ class MainActivity : ComponentActivity() {
         val boss = accounts.firstOrNull { it.isBoss } ?: return
         if (courierRunning || bossInstructionInFlight) return
         bossInstructionInFlight = true
-        lifecycleScope.launch {
+        bossInstructionJob = lifecycleScope.launch {
             try {
                 if (activeAccountId != boss.id) openAccount(boss)
+                if (!isAppForeground) return@launch
                 if (!waitForComposerReady(boss.id, isBoss = true)) {
                     Toast.makeText(
                         this@MainActivity,
@@ -545,6 +654,7 @@ class MainActivity : ComponentActivity() {
                         return@launch
                     }
                 }
+                if (!isAppForeground) return@launch
                 val result = sendPromptSuspend(
                     boss.id,
                     MuseAccount.BOSS_PRESET_INSTRUCTION,
@@ -568,6 +678,56 @@ class MainActivity : ComponentActivity() {
                 bossInstructionInFlight = false
             }
         }
+    }
+
+    private fun loadDismissedBossReplyFingerprints(): List<String> {
+        val raw = getSharedPreferences(BOSS_COURIER_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_DISMISSED_BOSS_REPLIES, null) ?: return emptyList()
+        return raw.split("\n").filter { it.isNotBlank() }
+    }
+
+    private fun saveDismissedBossReplyFingerprints(): Boolean {
+        // commit(), not apply(): the dismissal must survive Ambri
+        // closing the app immediately after tapping "Hapus".
+        return getSharedPreferences(BOSS_COURIER_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(
+                KEY_DISMISSED_BOSS_REPLIES,
+                dismissedBossReplyFingerprints.joinToString("\n")
+            )
+            .commit()
+    }
+
+    /**
+     * "Hapus antrean": clear ONLY the pending queue. The source
+     * reply fingerprints are persisted as dismissed so the same
+     * Gemini replies cannot re-queue after a restart; completed
+     * tasks and "Jalankan ulang semua" are left untouched.
+     */
+    private fun clearBossPendingTasks() {
+        if (courierRunning) {
+            Toast.makeText(this, "Kurir Bos sedang berjalan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clearedCount = bossPendingTasks.size
+        if (clearedCount == 0) return
+        dismissedBossReplyFingerprints = BossCourier.mergeDismissedFingerprints(
+            existing = dismissedBossReplyFingerprints,
+            newlyDismissed = bossPendingReplyFingerprints
+        )
+        val saved = saveDismissedBossReplyFingerprints()
+        bossPendingTasks = emptyList()
+        bossPendingReplyFingerprints.clear()
+        Toast.makeText(
+            this,
+            if (saved) {
+                "Antrean Bos dihapus ($clearedCount tugas)."
+            } else {
+                "Antrean dihapus, tapi penyimpanan gagal — " +
+                    "tugas bisa masuk lagi setelah aplikasi dibuka ulang."
+            },
+            if (saved) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun startBossCourierRun(rerunCompleted: Boolean) {
@@ -716,15 +876,27 @@ class MainActivity : ComponentActivity() {
                     var summarySent = false
                     try {
                         if (!interrupted && results.isNotEmpty()) {
-                            openAccount(boss, silent = true)
-                            if (isAppForeground &&
-                                waitForComposerReady(boss.id, isBoss = true)
-                            ) {
-                                val summary = BossCourier.buildSummary(results)
-                                val summaryResult = sendPromptSuspend(
-                                    boss.id, summary, isBoss = true
-                                )
-                                summarySent = isSendSuccess(summaryResult)
+                            // QC tahap 3: this finally runs in
+                            // NonCancellable, so onPause cancelling
+                            // the job cannot stop it. Never wake
+                            // the global JS timers or send the
+                            // summary while backgrounded; tasks
+                            // stay pending and the run can repeat.
+                            if (!isAppForeground) {
+                                interrupted = true
+                            } else {
+                                openAccount(boss, silent = true)
+                                if (waitForComposerReady(boss.id, isBoss = true) &&
+                                    isAppForeground
+                                ) {
+                                    val summary = BossCourier.buildSummary(results)
+                                    val summaryResult = sendPromptSuspend(
+                                        boss.id, summary, isBoss = true
+                                    )
+                                    summarySent = isSendSuccess(summaryResult)
+                                } else if (!isAppForeground) {
+                                    interrupted = true
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -743,6 +915,9 @@ class MainActivity : ComponentActivity() {
                                 .map { BossCourier.taskKey(it.task) }.toSet()
                             bossPendingTasks = bossPendingTasks.filter {
                                 BossCourier.taskKey(it) !in deliveredKeys
+                            }
+                            if (bossPendingTasks.isEmpty()) {
+                                bossPendingReplyFingerprints.clear()
                             }
                             val completedKeys = bossCompletedTasks
                                 .map { BossCourier.taskKey(it) }.toSet()
@@ -793,6 +968,10 @@ class MainActivity : ComponentActivity() {
             // `isActive` does not compile here — use the current
             // coroutine context instead.
             if (!currentCoroutineContext().isActive) return false
+            // Backgrounded mid-wait (incl. the courier summary in
+            // NonCancellable): stop polling instead of waking the
+            // global JS timers via ensureWebViewAwake.
+            if (!isAppForeground) return false
             if (isComposerReadySuspend(profileId, isBoss)) return true
             delay(500L)
         }
@@ -1107,6 +1286,7 @@ class MainActivity : ComponentActivity() {
     private fun handleNotificationIntent(intent: Intent?) {
         val targetAccountId = intent?.getStringExtra(MuseNotificationHelper.EXTRA_ACCOUNT_ID) ?: return
         val target = accounts.firstOrNull { it.id == targetAccountId } ?: return
+        if (bossBusyToast()) return
         openAccount(target)
     }
 

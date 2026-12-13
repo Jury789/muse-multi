@@ -46,6 +46,7 @@ import com.museai.container.ui.CourierTaskStatus
 import com.museai.container.ui.CourierTaskUiState
 import com.museai.container.ui.CourierResultLink
 import com.museai.container.ui.CourierUiState
+import com.museai.container.ui.ApprovalCardUiState
 import com.museai.container.ui.AddAccountSheet
 import com.museai.container.ui.DailyActivityPoint
 import com.museai.container.ui.HomeTab
@@ -142,6 +143,19 @@ class MainActivity : ComponentActivity() {
     // run (completed/failed/cancelled stay visible until Ambri
     // dismisses the panel or starts another run/prompt).
     private var courierUiState by mutableStateOf<CourierUiState?>(null)
+    // 1.3.6-bos — approval cards mirrored to the home panel,
+    // per-profile work status, and the last decision notice.
+    private var approvalCards by
+        mutableStateOf<Map<String, ApprovalCardUiState>>(emptyMap())
+    private var approvalNotice by mutableStateOf<String?>(null)
+    private var profileWorkStatus by
+        mutableStateOf<Map<String, ProfileWorkStatus>>(emptyMap())
+    private val profileFinishedAtElapsedMs = mutableMapOf<String, Long>()
+    private val notifiedApprovalFingerprints = mutableSetOf<String>()
+    private val approvalUnknownCounts = mutableMapOf<String, Int>()
+    private var homePollRoundRobin = 0
+    private var homeDiscoveryRoundRobin = 0
+    private var lastWaitApprovalCapExceeded = false
     private var courierCancelRequested = false
     private var courierInterruptedByBackground = false
     // Profiles the courier/prompt is driving; mirrored into
@@ -194,7 +208,7 @@ class MainActivity : ComponentActivity() {
     private var templateTheme by mutableStateOf("")
     private var templateDuration by mutableIntStateOf(15)
     private var templateCta by mutableStateOf("Cek keranjang kuning")
-    private var isAppForeground = true
+    private var isAppForeground by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -243,6 +257,22 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (activeAccount == null) {
+                  // 1.3.6-bos — light home poll (3s) ONLY for
+                  // profiles that can change state: the driven
+                  // profile, profiles with a known approval, and
+                  // profiles already showing a card. Idle home
+                  // never wakes a WebView (heat fix preserved).
+                  LaunchedEffect(
+                      activeAccountId, courierRunning,
+                      bossInstructionInFlight, isAppForeground
+                  ) {
+                      while (activeAccountId == null) {
+                          if (isAppForeground) {
+                              pollHomeApprovalAndStatus()
+                          }
+                          delay(4_000L)
+                      }
+                  }
                   Box(modifier = Modifier.fillMaxSize()) {
                     // 1.3.5-bos — driven WebView host. While the
                     // courier / Boss prompt runs and Ambri watches
@@ -275,6 +305,16 @@ class MainActivity : ComponentActivity() {
                         courierRunning = courierRunning,
                         bossPromptInFlight = bossInstructionInFlight,
                         courierUiState = courierUiState,
+                        approvalCards = approvalCards.values
+                            .sortedBy { it.accountLabel },
+                        approvalNotice = approvalNotice,
+                        profileWorkStatus = profileWorkStatus,
+                        onApprovalDecision = { accountId, action ->
+                            decideApproval(accountId, action)
+                        },
+                        onViewApprovalProfile = { accountId ->
+                            viewApprovalProfile(accountId)
+                        },
                         onCancelCourier = { cancelCourierOrPrompt() },
                         onDismissCourierPanel = {
                             if (!courierRunning && !bossInstructionInFlight) {
@@ -586,7 +626,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.3.5-bos"
+        }.getOrNull() ?: "1.3.6-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -624,6 +664,17 @@ class MainActivity : ComponentActivity() {
             diagnosticAgeSeconds = lastComposerDiagnostic?.let {
                 ((SystemClock.elapsedRealtime() -
                     lastComposerDiagnosticAtMs) / 1000L).coerceAtLeast(0L)
+            },
+            workStatusLines = ordered.map { account ->
+                "${account.label}: " +
+                    (profileWorkStatus[account.id]
+                        ?: ProfileWorkStatus.IDLE).label
+            },
+            approvalLines = approvalCards.values.map { card ->
+                "${card.accountLabel}: situs " +
+                    card.site.ifBlank { "(tidak terbaca)" } +
+                    ", pilihan " + card.buttonLabels.keys
+                        .joinToString("/") { it.name }
             }
         )
         val clipboard = getSystemService(
@@ -1062,6 +1113,538 @@ class MainActivity : ComponentActivity() {
         courierUiState = previous.copy(tasks = updatedTasks)
     }
 
+
+    // ------------------------------------------------------------------
+    // 1.3.6-bos — approval cards on the home panel + work status.
+    // A pending Muse permission card (live 2026-12-14) blocked the
+    // courier revision send: the task sat typed-but-unsent in
+    // Muse 2 and the run cancelled. Now the card is mirrored to
+    // home, Ambri decides there (never auto-approved), and the
+    // courier pauses instead of cancelling around it.
+    // ------------------------------------------------------------------
+
+    private fun setWorkStatus(accountId: String, status: ProfileWorkStatus) {
+        val previous = profileWorkStatus[accountId]
+        if (previous != status) {
+            profileWorkStatus = profileWorkStatus + (accountId to status)
+        }
+        if (status == ProfileWorkStatus.DONE &&
+            previous != ProfileWorkStatus.DONE
+        ) {
+            profileFinishedAtElapsedMs[accountId] =
+                SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun clearApprovalState(accountId: String) {
+        approvalCards[accountId]?.let { old ->
+            notifiedApprovalFingerprints.remove(
+                accountId + ":" + old.fingerprint
+            )
+        }
+        if (approvalCards.containsKey(accountId)) {
+            approvalCards = approvalCards - accountId
+        }
+        approvalUnknownCounts.remove(accountId)
+        if (profileWorkStatus[accountId] ==
+            ProfileWorkStatus.WAITING_APPROVAL
+        ) {
+            setWorkStatus(accountId, ProfileWorkStatus.IDLE)
+        }
+    }
+
+    private fun finishedRecently(accountId: String): Boolean {
+        val at = profileFinishedAtElapsedMs[accountId] ?: return false
+        return SystemClock.elapsedRealtime() - at < 600_000L
+    }
+
+    private suspend fun readApprovalCardSuspend(
+        accountId: String
+    ): String? = withTimeoutOrNull(3_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.readApprovalCard(accountId) { json ->
+                if (cont.isActive) cont.resume(json)
+            }
+        }
+    }
+
+    private suspend fun clickApprovalSuspend(
+        accountId: String,
+        action: ApprovalAction,
+        fingerprint: String
+    ): String = withTimeoutOrNull(5_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.clickApprovalButton(
+                accountId, action, fingerprint
+            ) { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+        }
+    } ?: "TIMEOUT"
+
+    /**
+     * Refresh one profile's mirrored approval card. Returns the
+     * card, or null when none is pending / the page did not
+     * answer. Only warm profiles are probed; a cold profile is
+     * never woken just to look for a card (heat).
+     */
+    private suspend fun refreshApprovalCard(
+        account: MuseAccount
+    ): ApprovalCardUiState? {
+        if (!isAppForeground ||
+            account.id !in webViewManager.warmAccountIds
+        ) {
+            if (approvalCards.containsKey(account.id)) {
+                approvalUnknownCounts[account.id] =
+                    (approvalUnknownCounts[account.id] ?: 0) + 1
+            }
+            return approvalCards[account.id]
+        }
+        val jsonText = readApprovalCardSuspend(account.id)
+        if (jsonText == null || jsonText == "NO_WEBVIEW" ||
+            jsonText.isBlank()
+        ) {
+            approvalUnknownCounts[account.id] =
+                (approvalUnknownCounts[account.id] ?: 0) + 1
+            return approvalCards[account.id]
+        }
+        val obj = runCatching { JSONObject(jsonText) }.getOrNull()
+        if (obj == null) {
+            approvalUnknownCounts[account.id] =
+                (approvalUnknownCounts[account.id] ?: 0) + 1
+            return approvalCards[account.id]
+        }
+        approvalUnknownCounts.remove(account.id)
+        if (!obj.optBoolean("found")) {
+            approvalCards[account.id]?.let { old ->
+                notifiedApprovalFingerprints.remove(
+                    account.id + ":" + old.fingerprint
+                )
+                approvalCards = approvalCards - account.id
+            }
+            if (account.pendingApprovalsCount > 0) {
+                updateAccountField(account.id) {
+                    it.copy(pendingApprovalsCount = 0)
+                }
+            }
+            return null
+        }
+        val labelsObj = obj.optJSONObject("labels")
+        val labels = mutableMapOf<ApprovalAction, String>()
+        ApprovalAction.entries.forEach { action ->
+            val label = labelsObj?.optString(action.name)?.trim()
+            if (!label.isNullOrBlank()) labels[action] = label
+        }
+        val body = obj.optString("body").trim()
+        if (!ApprovalLogic.isApprovalCard(body, labels.keys)) {
+            approvalCards[account.id]?.let { old ->
+                notifiedApprovalFingerprints.remove(
+                    account.id + ":" + old.fingerprint
+                )
+                approvalCards = approvalCards - account.id
+            }
+            if (account.pendingApprovalsCount > 0) {
+                updateAccountField(account.id) {
+                    it.copy(pendingApprovalsCount = 0)
+                }
+            }
+            return null
+        }
+        val previous = approvalCards[account.id]
+        val card = ApprovalCardUiState(
+            accountId = account.id,
+            accountLabel = account.label,
+            title = obj.optString("title").trim(),
+            body = body,
+            site = obj.optString("site").trim()
+                .ifBlank { ApprovalLogic.extractSite(body) },
+            buttonLabels = labels,
+            fingerprint = obj.optString("fingerprint").trim()
+                .ifBlank { ApprovalLogic.fingerprint(body) },
+            actionInFlight = previous?.actionInFlight == true &&
+                previous.fingerprint ==
+                obj.optString("fingerprint").trim()
+        )
+        if (previous?.fingerprint != card.fingerprint) {
+            approvalCards = approvalCards + (account.id to card)
+            val notifyKey = account.id + ":" + card.fingerprint
+            if (notifiedApprovalFingerprints.add(notifyKey)) {
+                MuseNotificationHelper.showApprovalAlert(
+                    this, account.id, account.label, 1
+                )
+            }
+        }
+        setWorkStatus(account.id, ProfileWorkStatus.WAITING_APPROVAL)
+        return approvalCards[account.id] ?: card
+    }
+
+    /**
+     * Home poll: approval cards + generating state for the few
+     * profiles that can change. Sequential, warm-only, and a
+     * no-op when nothing is driven and no approval is known.
+     */
+    private suspend fun pollHomeApprovalAndStatus() {
+        if (!isAppForeground || activeAccountId != null) return
+        // Status expiry for every profile (cheap, no JS).
+        accounts.forEach { account ->
+            val status = profileWorkStatus[account.id]
+            if (status == ProfileWorkStatus.DONE &&
+                !finishedRecently(account.id)
+            ) {
+                setWorkStatus(account.id, ProfileWorkStatus.IDLE)
+            }
+            if (status == ProfileWorkStatus.WORKING &&
+                !courierRunning && !bossInstructionInFlight &&
+                !approvalCards.containsKey(account.id)
+            ) {
+                setWorkStatus(
+                    account.id,
+                    if (finishedRecently(account.id)) {
+                        ProfileWorkStatus.DONE
+                    } else {
+                        ProfileWorkStatus.IDLE
+                    }
+                )
+            }
+            if (account.id !in profileWorkStatus) {
+                setWorkStatus(
+                    account.id,
+                    if (finishedRecently(account.id)) {
+                        ProfileWorkStatus.DONE
+                    } else {
+                        ProfileWorkStatus.IDLE
+                    }
+                )
+            }
+        }
+        val drivenId = courierUiState?.activeAccountId
+        val courierActive = courierRunning || bossInstructionInFlight
+        // One owner per profile: while the courier runs it polls
+        // the driven profile itself; home poll covers the rest
+        // round-robin (one warm profile per tick) so a card on
+        // a non-driven worker still surfaces without waking
+        // every WebView every few seconds (heat).
+        val warm = accounts.filter {
+            it.id in webViewManager.warmAccountIds &&
+                !(courierActive && it.id == drivenId)
+        }
+        if (warm.isEmpty()) return
+        val urgent = warm.filter {
+            it.pendingApprovalsCount > 0 ||
+                approvalCards.containsKey(it.id)
+        }
+        // Heat: full round-robin discovery only while the
+        // courier runs or a profile finished recently (card
+        // likely); idle home with no urgent profile does not
+        // wake WebViews at all. Urgent profiles also rotate
+        // one per tick instead of monopolising the poll.
+        val discovery = courierActive ||
+            accounts.any { finishedRecently(it.id) }
+        // Every 4th tick is a discovery slot so a stale urgent
+        // profile cannot starve card discovery elsewhere.
+        val pool = when {
+            urgent.isNotEmpty() &&
+                !(discovery && homePollRoundRobin % 4 == 3) -> urgent
+            discovery -> warm
+            urgent.isNotEmpty() -> urgent
+            else -> return
+        }
+        val discoverySlot = discovery &&
+            homePollRoundRobin % 4 == 3
+        val index = if (discoverySlot) {
+            val i = homeDiscoveryRoundRobin % pool.size
+            homeDiscoveryRoundRobin++
+            i
+        } else {
+            homePollRoundRobin % pool.size
+        }
+        homePollRoundRobin++
+        val targets = listOf(pool[index])
+        for (account in targets) {
+            if (!isAppForeground || activeAccountId != null) return
+            val card = refreshApprovalCard(account)
+            if (card != null) {
+                webViewManager.pauseWebView(account.id)
+                continue
+            }
+            val generating = isGeneratingStateSuspend(
+                account.id, isBoss = account.isBoss,
+                timeoutMs = 2_000L
+            )
+            setWorkStatus(
+                account.id,
+                ApprovalLogic.resolveWorkStatus(
+                    hasApprovalCard = false,
+                    generating = generating,
+                    courierActiveOnProfile = false,
+                    finishedRecently = finishedRecently(account.id)
+                )
+            )
+            // Non-driven profile: pause again even while the
+            // courier runs on another profile (heat, QC3 M5).
+            webViewManager.pauseWebView(account.id)
+        }
+        if (!courierActive) {
+            webViewManager.pauseTimersGlobal()
+        }
+    }
+
+    /**
+     * Forward Ambri's home-panel decision to the real card.
+     * Fingerprint-guarded in JS; the result is reported
+     * honestly and the panel refreshes either way.
+     */
+    private fun decideApproval(accountId: String, action: ApprovalAction) {
+        val account = accounts.firstOrNull { it.id == accountId } ?: return
+        val card = approvalCards[accountId] ?: return
+        if (card.actionInFlight) return
+        approvalCards = approvalCards + (accountId to
+            card.copy(actionInFlight = true))
+        lifecycleScope.launch {
+            val result = if (isAppForeground) {
+                clickApprovalSuspend(accountId, action, card.fingerprint)
+            } else {
+                "BACKGROUND"
+            }
+            when (result) {
+                "CLICKED" -> {
+                    // Verify the card actually cleared (or was
+                    // replaced by a new one) before claiming so.
+                    var cleared = false
+                    for (attempt in 0 until 6) {
+                        delay(700L)
+                        if (refreshApprovalCard(account) == null) {
+                            cleared = true
+                            break
+                        }
+                    }
+                    val sameCardStillThere = !cleared &&
+                        approvalCards[accountId]?.fingerprint ==
+                        card.fingerprint
+                    if (sameCardStillThere) {
+                        approvalCards[accountId]?.let { current ->
+                            approvalCards = approvalCards +
+                                (accountId to current.copy(
+                                    actionInFlight = false
+                                ))
+                        }
+                    }
+                    approvalNotice = when {
+                        cleared ->
+                            "Izin ${account.label} sudah diputuskan " +
+                                "(${card.buttonLabels[action] ?: action.name})."
+                        sameCardStillThere ->
+                            "Keputusan izin ${account.label} terkirim " +
+                                "tapi kartu yang sama masih tampil — " +
+                                "coba lagi atau tap Lihat profil."
+                        else ->
+                            "Keputusan izin ${account.label} terkirim, " +
+                                "kartu berikutnya masih tampil di panel."
+                    }
+                    if (cleared) {
+                        setWorkStatus(
+                            accountId,
+                            if (courierRunning ||
+                                bossInstructionInFlight
+                            ) {
+                                ProfileWorkStatus.WORKING
+                            } else {
+                                ProfileWorkStatus.IDLE
+                            }
+                        )
+                    }
+                }
+                "CHANGED" -> {
+                    approvalCards[accountId]?.let { current ->
+                        approvalCards = approvalCards + (accountId to
+                            current.copy(actionInFlight = false))
+                    }
+                    refreshApprovalCard(account)
+                    approvalCards[accountId]?.let { current ->
+                        if (current.actionInFlight) {
+                            approvalCards = approvalCards +
+                                (accountId to current.copy(
+                                    actionInFlight = false
+                                ))
+                        }
+                    }
+                    approvalNotice =
+                        "Kartu izin ${account.label} berubah sebelum " +
+                            "diklik — periksa kartu terbaru di panel, " +
+                            "lalu putuskan lagi."
+                }
+                "NONE" -> {
+                    clearApprovalState(accountId)
+                    approvalNotice =
+                        "Kartu izin ${account.label} sudah tidak ada " +
+                            "(mungkin sudah diputuskan di profilnya)."
+                }
+                else -> {
+                    approvalCards[accountId]?.let { current ->
+                        approvalCards = approvalCards + (accountId to
+                            current.copy(actionInFlight = false))
+                    }
+                    approvalNotice =
+                        "Keputusan izin ${account.label} belum " +
+                            "terkirim ($result) — tap Lihat profil " +
+                            "untuk memutuskan langsung di sana."
+                }
+            }
+        }
+    }
+
+    private fun viewApprovalProfile(accountId: String) {
+        val target = accounts.firstOrNull { it.id == accountId } ?: return
+        if ((courierRunning || bossInstructionInFlight) &&
+            courierUiState?.activeAccountId != accountId
+        ) {
+            Toast.makeText(
+                this,
+                "Kurir sedang mengerjakan profil lain — putuskan " +
+                    "izin ${target.label} dari panel beranda ini.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        manualOpenAccount(target)
+    }
+
+    /**
+     * 1.3.6-bos — after an approval card cleared, finish a send
+     * that was typed-but-unsent WITHOUT retyping (no duplicate):
+     * click the real send button only while our task text is
+     * still in the composer, then verify like a normal send.
+     */
+    private suspend fun resumeTypedSend(
+        account: MuseAccount,
+        taskText: String,
+        baselineReply: String?
+    ): String {
+        // QC1 Blocker 1: SENT only on strict proof — our probe
+        // text seen in the composer, then the composer empty
+        // after clicking send, same renderer epoch. An already
+        // empty composer, generating state, or a changed reply
+        // proves nothing (could be older work).
+        val startEpoch = webViewManager.rendererEpoch(account.id)
+        fun epochChanged(): Boolean = CourierLogic
+            .rendererEpochChanged(
+                startEpoch, webViewManager.rendererEpoch(account.id)
+            )
+        val probe = ApprovalLogic.normalizeComposerProbe(taskText)
+        if (probe.isEmpty()) return "UNKNOWN_SEND_RESULT"
+        val composer = readComposerTextSuspend(
+            account.id, isBoss = account.isBoss
+        )
+        val composerNorm = ApprovalLogic
+            .normalizeComposerProbe(composer.orEmpty())
+        // Exact full-text match: a shared 60-char prefix or a
+        // draft quoting the task must never be sent as the task.
+        if (composerNorm != probe) {
+            return "UNKNOWN_SEND_RESULT"
+        }
+        val clickResult = clickSendButtonSuspend(
+            account.id, isBoss = account.isBoss
+        )
+        if (clickResult != "CLICKED") {
+            return "TYPED_NOT_SENT_KEPT"
+        }
+        if (epochChanged()) return "UNKNOWN_SEND_RESULT"
+        val deadlineMs = SystemClock.elapsedRealtime() + 8_000L
+        while (SystemClock.elapsedRealtime() < deadlineMs) {
+            if (!isAppForeground) return "UNKNOWN_SEND_RESULT"
+            delay(500L)
+            if (epochChanged()) return "UNKNOWN_SEND_RESULT"
+            val now = readComposerTextSuspend(
+                account.id, isBoss = account.isBoss,
+                timeoutMs = 2_000L
+            )
+            if (epochChanged()) return "UNKNOWN_SEND_RESULT"
+            if (now != null && now.isBlank()) return "SENT"
+        }
+        val finalComposer = readComposerTextSuspend(
+            account.id, isBoss = account.isBoss, timeoutMs = 1_000L
+        )
+        return if (ApprovalLogic.normalizeComposerProbe(
+                finalComposer.orEmpty()
+            ) == probe
+        ) {
+            // Proven still unsent: caller keeps the task queued
+            // for a later resume, never marks it delivered.
+            "TYPED_NOT_SENT_KEPT"
+        } else {
+            "UNKNOWN_SEND_RESULT"
+        }
+    }
+
+    /**
+     * Courier pause around a pending approval card: panel shows
+     * "Butuh izin di X", the task is neither sent nor marked
+     * done, and the run resumes by itself once Ambri decides
+     * (home panel or profile). Returns false only when the run
+     * must stop (cancel / background); the task then stays
+     * queued exactly as before.
+     */
+    private suspend fun awaitApprovalClear(
+        account: MuseAccount,
+        taskIndex: Int? = null,
+        resumeStage: CourierStage,
+        resumeMessage: String,
+        maxWaitMs: Long = Long.MAX_VALUE
+    ): Boolean {
+        var card = refreshApprovalCard(account)
+        if (card == null) return true
+        updateCourierUiState(
+            stage = CourierStage.WAITING_APPROVAL,
+            message = "Butuh izin di ${account.label} — putuskan " +
+                "di panel izin beranda, kurir lanjut otomatis.",
+            activeAccount = account,
+            canCancel = true
+        )
+        val waitStartMs = SystemClock.elapsedRealtime()
+        if (taskIndex != null) {
+            updateCourierTaskUi(
+                taskIndex, CourierTaskStatus.RUNNING,
+                detail = "Menunggu izin di ${account.label}",
+                workerLabel = account.label
+            )
+        }
+        while (card != null) {
+            if (!currentCoroutineContext().isActive ||
+                courierCancelRequested || !isAppForeground
+            ) {
+                return false
+            }
+            // QC1 Major 8: a card that only ever returns
+            // "unknown" (JS timeout / dead WebView) must not
+            // hang the courier forever; the task stays queued.
+            if (SystemClock.elapsedRealtime() - waitStartMs >
+                maxWaitMs
+            ) {
+                approvalNotice =
+                    "Menunggu izin ${account.label} terlalu lama — " +
+                        "kurir dijeda, hasil tersimpan dan tidak " +
+                        "diulang. Putuskan izin lalu jalankan lagi."
+                return false
+            }
+            if ((approvalUnknownCounts[account.id] ?: 0) >= 10) {
+                approvalNotice =
+                    "Kartu izin ${account.label} tidak bisa " +
+                        "diperiksa lagi — kurir dijeda, tugas " +
+                        "tetap antre. Tap Lihat profil."
+                return false
+            }
+            delay(2_000L)
+            card = refreshApprovalCard(account)
+        }
+        updateCourierUiState(
+            stage = resumeStage,
+            message = resumeMessage,
+            activeAccount = account
+        )
+        setWorkStatus(account.id, ProfileWorkStatus.WORKING)
+        return true
+    }
+
     /** Cancel button on the monitor panel (courier or Boss prompt). */
     private fun cancelCourierOrPrompt() {
         if (courierCancelRequested) return
@@ -1461,6 +2044,19 @@ class MainActivity : ComponentActivity() {
             try {
                 openDrivenAccount(boss)
                 if (!isAppForeground) return@launch
+                if (refreshApprovalCard(boss) != null &&
+                    !awaitApprovalClear(
+                        boss, taskIndex = null,
+                        resumeStage = CourierStage.SENDING_BOSS_PROMPT,
+                        resumeMessage = "Mengirim perintah ke " +
+                            "Gemini — boleh pantau dari halaman utama."
+                    )
+                ) {
+                    promptFailureMessage =
+                        "Pengiriman ke Gemini dijeda karena kartu " +
+                            "izin — perintah belum terkirim."
+                    return@launch
+                }
                 if (!waitForComposerReady(boss.id, isBoss = true)) {
                     // 1.3.5-bos: specific, honest wording from
                     // the captured diagnostic (login redirect /
@@ -1488,7 +2084,12 @@ class MainActivity : ComponentActivity() {
                     ).show()
                     return@launch
                 }
-                if (existingComposer.isNotBlank()) {
+                val composerHoldsPrompt = ApprovalLogic
+                    .normalizeComposerProbe(existingComposer) ==
+                    ApprovalLogic.normalizeComposerProbe(prompt)
+                if (existingComposer.isNotBlank() &&
+                    !composerHoldsPrompt
+                ) {
                     // Never append onto Ambri's text (including a
                     // leftover unsent preset from 1.3.2). Open the
                     // Boss chat so he can clear it himself.
@@ -1502,16 +2103,35 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
                 if (!isAppForeground) return@launch
+                // 1.3.6-bos: never type onto a profile blocked
+                // by an approval card; pause on the home panel.
+                if (!awaitApprovalClear(
+                        boss, taskIndex = null,
+                        resumeStage = CourierStage.SENDING_BOSS_PROMPT,
+                        resumeMessage = "Mengirim perintah ke Gemini — " +
+                            "boleh pantau dari halaman utama."
+                    )
+                ) {
+                    promptFailureMessage =
+                        "Pengiriman ke Gemini dijeda karena kartu " +
+                            "izin — perintah belum terkirim."
+                    return@launch
+                }
+                setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
                 val baselineReply = readReplyOrNullSuspend(boss.id, isBoss = true)
                 // Shield the verified send: cancelling mid-send
                 // must not leave a possibly-sent prompt reported
                 // as cancelled (duplicate on re-send). Cancel
                 // applies before/after this point instead.
                 val result = withContext(NonCancellable) {
-                    sendPromptVerifiedSuspend(
-                        boss.id, prompt, isBoss = true,
-                        baselineReply = baselineReply
-                    )
+                    if (composerHoldsPrompt) {
+                        resumeTypedSend(boss, prompt, baselineReply)
+                    } else {
+                        sendPromptVerifiedSuspend(
+                            boss.id, prompt, isBoss = true,
+                            baselineReply = baselineReply
+                        )
+                    }
                 }
                 when {
                     isSendSuccess(result) -> {
@@ -1833,6 +2453,32 @@ class MainActivity : ComponentActivity() {
             // stay true forever (navigation would lock for good).
             try {
                 openDrivenAccount(boss)
+                if (refreshApprovalCard(boss) != null &&
+                    !awaitApprovalClear(
+                        boss, taskIndex = null,
+                        resumeStage = CourierStage.PREPARING,
+                        resumeMessage = "Memeriksa kotak chat " +
+                            "Gemini sebelum tugas dikirim."
+                    )
+                ) {
+                    courierUiState?.tasks?.indices?.forEach { index ->
+                        updateCourierTaskUi(
+                            index, CourierTaskStatus.CANCELLED,
+                            detail = "Menunggu izin — tetap antre"
+                        )
+                    }
+                    updateCourierUiState(
+                        stage = CourierStage.CANCELLED,
+                        message = "Kurir dijeda karena kartu izin " +
+                            "di Bos — tugas tetap antre.",
+                        activeAccount = boss,
+                        running = false
+                    )
+                    courierRunning = false
+                    updateDrivenAccountIds(emptySet())
+                    scheduleHomeWebViewRest()
+                    return@launch
+                }
                 val bossComposerReady = isAppForeground &&
                     waitForComposerReady(boss.id, isBoss = true)
                 val bossComposer = if (bossComposerReady) {
@@ -1840,7 +2486,20 @@ class MainActivity : ComponentActivity() {
                 } else {
                     null
                 }
-                if (bossComposer == null || bossComposer.isNotBlank()) {
+                val composerHoldsStashedSummary =
+                    bossComposer != null &&
+                        stashedSummaryResults.isNotEmpty() &&
+                        ApprovalLogic.normalizeComposerProbe(
+                            bossComposer
+                        ) == ApprovalLogic.normalizeComposerProbe(
+                            BossCourier.buildSummary(
+                                stashedSummaryResults
+                            )
+                        )
+                if (bossComposer == null ||
+                    (bossComposer.isNotBlank() &&
+                        !composerHoldsStashedSummary)
+                ) {
                     val preflightMessage = if (
                         courierInterruptedByBackground
                     ) {
@@ -1993,6 +2652,26 @@ class MainActivity : ComponentActivity() {
                         interrupted = true
                         break
                     }
+                    // QC1 Major 9: approval check before the
+                    // composer wait too — a modal card can hide
+                    // the composer and must pause, not fail.
+                    if (refreshApprovalCard(worker) != null &&
+                        !awaitApprovalClear(
+                            worker, taskIndex = taskIndex,
+                            resumeStage =
+                                CourierStage.SENDING_TO_WORKER,
+                            resumeMessage = "Mengirim tugas ke " +
+                                "${worker.label}."
+                        )
+                    ) {
+                        interrupted = true
+                        updateCourierTaskUi(
+                            taskIndex,
+                            CourierTaskStatus.CANCELLED,
+                            detail = "Menunggu izin — tetap antre"
+                        )
+                        break
+                    }
                     if (!waitForComposerReady(worker.id, isBoss = false)) {
                         updateCourierTaskUi(
                             taskIndex,
@@ -2034,6 +2713,41 @@ class MainActivity : ComponentActivity() {
                         )
                         break
                     }
+                    // 1.3.6-bos preflight: a pending approval
+                    // card pauses the courier BEFORE anything is
+                    // typed (live failure: task typed-but-unsent
+                    // behind Muse 2's permission card). The task
+                    // stays queued, never marked delivered.
+                    if (!awaitApprovalClear(
+                            worker, taskIndex = taskIndex,
+                            resumeStage = CourierStage.SENDING_TO_WORKER,
+                            resumeMessage = "Mengirim tugas ke " +
+                                "${worker.label}."
+                        )
+                    ) {
+                        interrupted = true
+                        updateCourierTaskUi(
+                            taskIndex,
+                            CourierTaskStatus.CANCELLED,
+                            detail = "Menunggu izin — tetap antre"
+                        )
+                        break
+                    }
+                    setWorkStatus(worker.id, ProfileWorkStatus.WORKING)
+                    // QC1 Blocker 2 recovery: an earlier run may
+                    // have left THIS task typed-but-unsent in the
+                    // composer (cancel during approval pause).
+                    // Resume that exact text instead of failing
+                    // COMPOSER_NOT_EMPTY forever or retyping.
+                    val existingComposer = readComposerTextSuspend(
+                        worker.id, isBoss = false
+                    )
+                    val taskProbe = ApprovalLogic
+                        .normalizeComposerProbe(task.taskText)
+                    val composerHoldsTask = taskProbe.isNotEmpty() &&
+                        ApprovalLogic.normalizeComposerProbe(
+                            existingComposer.orEmpty()
+                        ) == taskProbe
                     // Snapshot the worker's reply BEFORE sending, so
                     // waitForWorkerReply can only accept a NEW reply.
                     // QC round 2 N8: the baseline is nullable — null
@@ -2049,11 +2763,57 @@ class MainActivity : ComponentActivity() {
                     // Shield the verified send (see Boss prompt):
                     // a cancel landing here must not duplicate a
                     // task that actually reached the worker.
-                    val sendResult = withContext(NonCancellable) {
-                        sendPromptVerifiedSuspend(
-                            worker.id, task.taskText, isBoss = false,
-                            baselineReply = baselineReply
+                    var sendResult = withContext(NonCancellable) {
+                        if (composerHoldsTask) {
+                            resumeTypedSend(
+                                worker, task.taskText, baselineReply
+                            )
+                        } else {
+                            sendPromptVerifiedSuspend(
+                                worker.id, task.taskText,
+                                isBoss = false,
+                                baselineReply = baselineReply
+                            )
+                        }
+                    }
+                    // 1.3.6-bos: typed-but-unsent behind an
+                    // approval card is recoverable — pause for
+                    // Ambri's decision, then finish THIS send
+                    // (click send only, never retype/duplicate).
+                    if (!isSendSuccess(sendResult) &&
+                        sendResult in setOf(
+                            "TYPED_NOT_SENT", "UNKNOWN_SEND_RESULT",
+                            "TIMEOUT"
+                        ) &&
+                        refreshApprovalCard(worker) != null
+                    ) {
+                        if (awaitApprovalClear(
+                                worker, taskIndex = taskIndex,
+                                resumeStage =
+                                    CourierStage.SENDING_TO_WORKER,
+                                resumeMessage = "Mengirim tugas ke " +
+                                    "${worker.label}."
+                            )
+                        ) {
+                            sendResult = withContext(NonCancellable) {
+                                resumeTypedSend(
+                                    worker, task.taskText,
+                                    baselineReply
+                                )
+                            }
+                        }
+                    }
+                    if (sendResult == "TYPED_NOT_SENT_KEPT") {
+                        // Proven unsent, text still in composer:
+                        // task stays queued for resume next run,
+                        // never delivered, never summarised away.
+                        updateCourierTaskUi(
+                            taskIndex,
+                            CourierTaskStatus.CANCELLED,
+                            detail = "Belum terkirim — tetap antre"
                         )
+                        interrupted = true
+                        break
                     }
                     if (!isSendSuccess(sendResult)) {
                         val ambiguousSend = sendResult in setOf(
@@ -2167,8 +2927,12 @@ class MainActivity : ComponentActivity() {
                     // was not delivered.
                     val epochAtWaitStart =
                         webViewManager.rendererEpoch(worker.id)
-                    val reply = waitForWorkerReply(worker.id, baselineReply)
+                    lastWaitApprovalCapExceeded = false
+                    val reply = waitForWorkerReply(worker, baselineReply, taskIndex)
                     if (reply.isNotBlank()) {
+                        setWorkStatus(
+                            worker.id, ProfileWorkStatus.DONE
+                        )
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.DONE,
@@ -2187,7 +2951,10 @@ class MainActivity : ComponentActivity() {
                         replyBlank = reply.isBlank()
                     ) || (reply.isBlank() &&
                         rendererDeadAccountId == worker.id)
+                    val approvalCapExceeded =
+                        reply.isBlank() && lastWaitApprovalCapExceeded
                     val stillGenerating = reply.isBlank() && !rendererDied &&
+                        !approvalCapExceeded &&
                         worker.id in webViewManager.warmAccountIds &&
                         isGeneratingSuspend(worker.id, isBoss = false)
                     if (rendererDied) {
@@ -2231,7 +2998,7 @@ class MainActivity : ComponentActivity() {
                         // the task reached the worker, so it is
                         // delivered and never re-sent (duplicate).
                         delivered = reply.isNotBlank() || stillGenerating ||
-                            rendererDied
+                            rendererDied || approvalCapExceeded
                     )
                 }
             } catch (e: CancellationException) {
@@ -2243,6 +3010,7 @@ class MainActivity : ComponentActivity() {
                 withContext(NonCancellable) {
                     var summarySent = false
                     var summaryAmbiguous = false
+                    var oldSummaryDelivered = false
                     var summaryResultCode = ""
                     // Mark tasks that never finished as cancelled
                     // on the panel; they stay in the real queue.
@@ -2313,17 +3081,98 @@ class MainActivity : ComponentActivity() {
                                     canCancel = false
                                 )
                                 openDrivenAccount(boss)
-                                if (waitForComposerReady(boss.id, isBoss = true) &&
+                                setWorkStatus(
+                                    boss.id, ProfileWorkStatus.WORKING
+                                )
+                                // QC1 Major 9: approval pause
+                                // before the summary too; if it
+                                // cannot clear, the summary stays
+                                // stashed instead of ambiguous-sent.
+                                val summaryApprovalClear =
+                                    refreshApprovalCard(boss) == null ||
+                                        awaitApprovalClear(
+                                            boss, taskIndex = null,
+                                            resumeStage =
+                                                CourierStage
+                                                    .SENDING_SUMMARY,
+                                            resumeMessage =
+                                                "Mengirim ringkasan " +
+                                                    "hasil pekerja ke Gemini.",
+                                            maxWaitMs = 180_000L
+                                        )
+                                if (summaryApprovalClear &&
+                                    waitForComposerReady(boss.id, isBoss = true) &&
                                     isAppForeground
                                 ) {
-                                    val summary =
+                                    var summary =
                                         BossCourier.buildSummary(summaryResults)
+                                    val composerBeforeSummary =
+                                        readComposerTextSuspend(
+                                            boss.id, isBoss = true
+                                        )
+                                    if (stashedSummaryResults
+                                            .isNotEmpty() &&
+                                        results.isNotEmpty() &&
+                                        ApprovalLogic
+                                            .normalizeComposerProbe(
+                                                composerBeforeSummary
+                                                    .orEmpty()
+                                            ) == ApprovalLogic
+                                            .normalizeComposerProbe(
+                                                BossCourier.buildSummary(
+                                                    stashedSummaryResults
+                                                )
+                                            )
+                                    ) {
+                                        val oldSummary = BossCourier
+                                            .buildSummary(
+                                                stashedSummaryResults
+                                            )
+                                        val oldResult = resumeTypedSend(
+                                            boss, oldSummary,
+                                            readReplyOrNullSuspend(
+                                                boss.id, isBoss = true
+                                            )
+                                        )
+                                        if (isSendSuccess(oldResult) ||
+                                            oldResult in setOf(
+                                                "UNKNOWN_SEND_RESULT",
+                                                "TIMEOUT"
+                                            )
+                                        ) {
+                                            oldSummaryDelivered = true
+                                            summary = BossCourier
+                                                .buildSummary(results)
+                                        }
+                                    }
                                     val bossBaseline =
                                         readReplyOrNullSuspend(boss.id, isBoss = true)
-                                    val summaryResult = sendPromptVerifiedSuspend(
-                                        boss.id, summary, isBoss = true,
-                                        baselineReply = bossBaseline
-                                    )
+                                    val bossComposerNow =
+                                        readComposerTextSuspend(
+                                            boss.id, isBoss = true
+                                        )
+                                    val summaryResult =
+                                        if (ApprovalLogic
+                                                .normalizeComposerProbe(
+                                                    bossComposerNow
+                                                        .orEmpty()
+                                                ) == ApprovalLogic
+                                                .normalizeComposerProbe(
+                                                    summary
+                                                )
+                                        ) {
+                                            resumeTypedSend(
+                                                boss, summary,
+                                                bossBaseline
+                                            )
+                                        } else {
+                                            sendPromptVerifiedSuspend(
+                                                boss.id, summary,
+                                                isBoss = true,
+                                                baselineReply =
+                                                    bossBaseline
+                                            )
+                                        }
                                     summaryResultCode = summaryResult
                                     summarySent = isSendSuccess(summaryResult)
                                     if (!summarySent && summaryResult in setOf(
@@ -2429,6 +3278,17 @@ class MainActivity : ComponentActivity() {
                                     activeAccount = boss,
                                     running = false
                                 )
+                                setWorkStatus(
+                                    boss.id, ProfileWorkStatus.DONE
+                                )
+                                MuseNotificationHelper
+                                    .showCourierFinished(
+                                        this@MainActivity, boss.id,
+                                        "$deliveredCount/" +
+                                            "${summaryResults.size} tugas " +
+                                            "terkirim, ringkasan sudah " +
+                                            "di Gemini."
+                                    )
                                 Toast.makeText(
                                     this@MainActivity,
                                     "Kurir selesai: $deliveredCount/${summaryResults.size} tugas terkirim.",
@@ -2441,8 +3301,24 @@ class MainActivity : ComponentActivity() {
                             // and cleared from pending so those
                             // workers are never re-run; unfinished
                             // tasks stay pending.
+                            val oldStashKeys = if (
+                                oldSummaryDelivered
+                            ) {
+                                stashedSummaryResults.map {
+                                    BossCourier.taskKey(it.task)
+                                }.toSet()
+                            } else {
+                                emptySet()
+                            }
                             val deliveredResults = summaryResults
                                 .filter { it.delivered }
+                                .filter {
+                                    BossCourier.taskKey(it.task) !in
+                                        oldStashKeys
+                                }
+                            if (oldSummaryDelivered) {
+                                stashedSummaryResults = emptyList()
+                            }
                             if (deliveredResults.isNotEmpty()) {
                                 val stashKeys = stashedSummaryResults
                                     .map { BossCourier.taskKey(it.task) }
@@ -2550,6 +3426,17 @@ class MainActivity : ComponentActivity() {
                                     Toast.LENGTH_LONG
                                 ).show()
                             }
+                        }
+                        if (!summarySent &&
+                            summaryResults.any { it.delivered }
+                        ) {
+                            MuseNotificationHelper
+                                .showCourierFinished(
+                                    this@MainActivity, boss.id,
+                                    "Hasil pekerja tersimpan — " +
+                                        "ringkasan ke Gemini belum " +
+                                        "terkirim, cek panel beranda."
+                                )
                         }
                         persistCourierMemory()
                         courierRunning = false
@@ -3114,7 +4001,12 @@ class MainActivity : ComponentActivity() {
      * being returned as stale text — a false timeout, not a
      * false success.
      */
-    private suspend fun waitForWorkerReply(workerId: String, baseline: String?): String {
+    private suspend fun waitForWorkerReply(
+        worker: MuseAccount,
+        baseline: String?,
+        taskIndex: Int? = null
+    ): String {
+        val workerId = worker.id
         // QC round 3 #13 (null-baseline rule): when the pre-send
         // baseline timed out (null), there is no trusted snapshot
         // of the old reply, so the first text observed AFTER the
@@ -3128,7 +4020,12 @@ class MainActivity : ComponentActivity() {
         var missingWebViewPolls = 0
         val startMs = SystemClock.elapsedRealtime()
         var deadlineMs = startMs + 180_000L
-        val hardDeadlineMs = startMs + 600_000L
+        var hardDeadlineMs = startMs + 600_000L
+        // 1.3.6-bos: time spent blocked on Ambri's approval
+        // decision does not eat the reply budget (bounded).
+        var approvalWaitMs = 0L
+        var approvalPanelShown = false
+        var approvalCheckDisabled = false
         // QC tahap 3 M3-1: the send was already verified when
         // this wait starts. Snapshot the renderer epoch; ANY
         // death from here (first death included) ends the wait
@@ -3166,6 +4063,76 @@ class MainActivity : ComponentActivity() {
                 continue
             }
             missingWebViewPolls = 0
+            // 1.3.6-bos: an approval card mid-work pauses the
+            // wait on the home panel instead of timing out or
+            // cancelling; deadlines shift by the blocked time.
+            val approvalPollStartMs =
+                SystemClock.elapsedRealtime()
+            val approvalCard = if (approvalCheckDisabled) {
+                null
+            } else {
+                refreshApprovalCard(worker)
+            }
+            if (approvalCard != null &&
+                (approvalUnknownCounts[worker.id] ?: 0) >= 10
+            ) {
+                // Stale card + dead JS must not block reading a
+                // reply that may already exist.
+                approvalCheckDisabled = true
+            }
+            if (approvalCard != null && !approvalCheckDisabled) {
+                if (!approvalPanelShown) {
+                    approvalPanelShown = true
+                    updateCourierUiState(
+                        stage = CourierStage.WAITING_APPROVAL,
+                        message = "Butuh izin di ${worker.label} — " +
+                            "putuskan di panel izin beranda, kurir " +
+                            "lanjut otomatis.",
+                        activeAccount = worker
+                    )
+                    if (taskIndex != null) {
+                        updateCourierTaskUi(
+                            taskIndex, CourierTaskStatus.RUNNING,
+                            detail = "Menunggu izin di " +
+                                worker.label,
+                            workerLabel = worker.label
+                        )
+                    }
+                }
+                val blockedMs = 2_000L +
+                    (SystemClock.elapsedRealtime() -
+                        approvalPollStartMs)
+                if (approvalWaitMs < 1_800_000L) {
+                    deadlineMs += blockedMs
+                    hardDeadlineMs += blockedMs
+                    approvalWaitMs += blockedMs
+                } else {
+                    // Cap reached: the task WAS delivered, so
+                    // the caller must treat it delivered-
+                    // ambiguous, never re-queue it.
+                    lastWaitApprovalCapExceeded = true
+                    return ""
+                }
+                stablePolls = 0
+                continue
+            }
+            if (approvalPanelShown) {
+                approvalPanelShown = false
+                updateCourierUiState(
+                    stage = CourierStage.WAITING_WORKER,
+                    message = "Menunggu balasan ${worker.label} — " +
+                        "boleh keluar dan pantau dari halaman utama.",
+                    activeAccount = worker
+                )
+                if (taskIndex != null) {
+                    updateCourierTaskUi(
+                        taskIndex, CourierTaskStatus.RUNNING,
+                        detail = "Menunggu balasan",
+                        workerLabel = worker.label
+                    )
+                }
+                setWorkStatus(worker.id, ProfileWorkStatus.WORKING)
+            }
             // Minor 9: poll reads are capped by the time left
             // to the current deadline (and the 10-minute hard
             // cap), instead of each overshooting by up to 10s.
@@ -3271,6 +4238,7 @@ class MainActivity : ComponentActivity() {
             flushActiveSessionDuration()
             activeAccountId = null
         }
+        clearApprovalState(account.id)
         webViewManager.resetOrDeleteProfile(account.id)
         warmAccountIds = webViewManager.warmAccountIds
         val updated = accounts.map { item ->
@@ -3336,6 +4304,7 @@ class MainActivity : ComponentActivity() {
             sessionStartElapsedMs = 0L
             activeAccountId = null
         }
+        clearApprovalState(account.id)
         webViewManager.resetOrDeleteProfile(account.id)
         warmAccountIds = webViewManager.warmAccountIds
         val updated = accounts.filterNot { it.id == account.id }
@@ -3345,12 +4314,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closeWarmTab(account: MuseAccount) {
+        clearApprovalState(account.id)
         webViewManager.destroyWebView(account.id, clearCache = false)
         warmAccountIds = webViewManager.warmAccountIds
         refreshTelemetry(probeNetwork = false, checkCookies = false)
     }
 
     private fun closeAllWarmTabs() {
+        accounts.forEach { clearApprovalState(it.id) }
         webViewManager.destroyAll()
         warmAccountIds = webViewManager.warmAccountIds
         refreshTelemetry(probeNetwork = false, checkCookies = false)
@@ -3404,6 +4375,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleNotificationIntent(intent: Intent?) {
+        // Courier-finished taps land on the home panel (result
+        // links live there), not inside the Boss profile.
+        if (intent?.getBooleanExtra(
+                MuseNotificationHelper.EXTRA_OPEN_HOME, false
+            ) == true
+        ) {
+            if (activeAccountId != null &&
+                !courierRunning && !bossInstructionInFlight
+            ) {
+                returnToHome()
+            }
+            return
+        }
         val targetAccountId = intent?.getStringExtra(MuseNotificationHelper.EXTRA_ACCOUNT_ID) ?: return
         val target = accounts.firstOrNull { it.id == targetAccountId } ?: return
         manualOpenAccount(target)

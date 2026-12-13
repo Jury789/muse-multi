@@ -243,7 +243,12 @@ object TestReport {
         lastError: String?,
         resultLinks: List<String>,
         diagnostic: ComposerDiagnostic?,
-        diagnosticAgeSeconds: Long? = null
+        diagnosticAgeSeconds: Long? = null,
+        // 1.3.6-bos: per-profile work status + pending approval
+        // summary (profile, site, offered actions only — never
+        // the card body, which can quote chat content).
+        workStatusLines: List<String> = emptyList(),
+        approvalLines: List<String> = emptyList()
     ): String = buildString {
         appendLine("Laporan Tes Muse Multi")
         appendLine("Versi: $versionName")
@@ -254,6 +259,19 @@ object TestReport {
             appendLine("- (tidak ada profil)")
         } else {
             sessions.forEach { appendLine("- $it") }
+        }
+        appendLine()
+        appendLine("Status kerja profil:")
+        if (workStatusLines.isEmpty()) {
+            appendLine("- (tidak ada profil)")
+        } else {
+            workStatusLines.forEach { appendLine("- $it") }
+        }
+        appendLine("Kartu izin menunggu:")
+        if (approvalLines.isEmpty()) {
+            appendLine("- (tidak ada)")
+        } else {
+            approvalLines.forEach { appendLine("- $it") }
         }
         appendLine()
         appendLine("Antrean tugas Bos: $queueCount")

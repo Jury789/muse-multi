@@ -2,6 +2,7 @@ package com.museai.container.ui
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import com.museai.container.ApprovalAction
 
 enum class AccountStatus(val label: String) {
     ACTIVE("Sesi Aktif"),
@@ -117,6 +118,7 @@ enum class CourierStage(val label: String) {
     PREPARING("Menyiapkan kurir"),
     SENDING_TO_WORKER("Mengirim tugas"),
     WAITING_WORKER("Menunggu balasan pekerja"),
+    WAITING_APPROVAL("Menunggu izin"),
     SENDING_SUMMARY("Mengirim ringkasan ke Gemini"),
     SENDING_BOSS_PROMPT("Mengirim perintah ke Gemini"),
     CANCELLING("Membatalkan kurir"),
@@ -160,6 +162,24 @@ data class CourierUiState(
     val canCancel: Boolean = true,
     /** Result links extracted from worker replies (MP4 first). */
     val resultLinks: List<CourierResultLink> = emptyList()
+)
+
+/**
+ * 1.3.6-bos — an approval/permission card detected in a
+ * profile's WebView, mirrored on the home panel. [buttonLabels]
+ * keeps the card's original wording per action; [fingerprint]
+ * guards the forwarded click against a changed card.
+ */
+@Immutable
+data class ApprovalCardUiState(
+    val accountId: String,
+    val accountLabel: String,
+    val title: String,
+    val body: String,
+    val site: String,
+    val buttonLabels: Map<ApprovalAction, String>,
+    val fingerprint: String,
+    val actionInFlight: Boolean = false
 )
 
 @Immutable

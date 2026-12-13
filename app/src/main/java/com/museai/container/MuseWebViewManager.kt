@@ -91,6 +91,12 @@ class MuseWebViewManager {
     @Volatile
     var evictProtectedAccountIds: Set<String> = emptySet()
 
+    /** Pause the global JS timers again after a home poll. */
+    fun pauseTimersGlobal() {
+        val webView = cachedWebViews.values.firstOrNull() ?: return
+        runOnMain { runCatching { webView.pauseTimers() } }
+    }
+
     fun pauseWebView(accountId: String) {
         cachedWebViews[accountId]?.let { webView ->
             runOnMain { runCatching { webView.onPause() } }
@@ -405,6 +411,49 @@ class MuseWebViewManager {
         val js = if (isBoss) GeminiComposerJs.clickSendJs()
         else MuseComposerJs.clickSendJs()
         evalJs(webView, js) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * 1.3.6-bos — read a pending approval/permission card from
+     * the warm WebView, as a JSON string (see ApprovalJs).
+     * NO_WEBVIEW when the profile is not warm; the caller must
+     * not treat that as "no card" for a driven profile.
+     */
+    fun readApprovalCard(
+        profileId: String,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("NO_WEBVIEW")
+            return
+        }
+        evalJs(webView, ApprovalJs.detectJs()) { raw ->
+            onResult(decodeJsString(raw))
+        }
+    }
+
+    /**
+     * 1.3.6-bos — forward Ambri's home-panel decision to the
+     * real approval button. The JS re-detects the card and
+     * refuses (CHANGED / NONE) when it is not the exact card
+     * Ambri saw; it never clicks on its own initiative.
+     */
+    fun clickApprovalButton(
+        profileId: String,
+        action: ApprovalAction,
+        expectedFingerprint: String,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("NO_WEBVIEW")
+            return
+        }
+        evalJs(
+            webView,
+            ApprovalJs.clickJs(action, expectedFingerprint)
+        ) { raw -> onResult(decodeJsString(raw)) }
     }
 
     /**

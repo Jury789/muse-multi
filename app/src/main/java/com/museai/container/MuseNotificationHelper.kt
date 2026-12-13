@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 
 object MuseNotificationHelper {
     const val EXTRA_ACCOUNT_ID = "extra_account_id"
+    const val EXTRA_OPEN_HOME = "extra_open_home"
     private const val CHANNEL_MESSAGES = "muse_incoming_messages"
     private const val CHANNEL_APPROVALS = "muse_approvals"
 
@@ -96,14 +97,50 @@ object MuseNotificationHelper {
         }
     }
 
+    /**
+     * 1.3.6-bos — one notification when a courier run finishes,
+     * so Ambri does not have to watch the panel. Tapping opens
+     * the app home (Boss profile), where the panel + result
+     * links are. Called once per run by MainActivity.
+     */
+    fun showCourierFinished(
+        context: Context,
+        accountId: String,
+        message: String
+    ) {
+        if (!canPostNotifications(context)) return
+        ensureChannels(context)
+        val pendingIntent = buildAccountPendingIntent(
+            context, accountId, requestCodeOffset = 300,
+            openHome = true
+        )
+        val notification = NotificationCompat.Builder(
+            context, CHANNEL_MESSAGES
+        )
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Kurir Bos selesai")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        runCatching {
+            NotificationManagerCompat.from(context)
+                .notify(("courier_$accountId").hashCode(), notification)
+        }
+    }
+
     private fun buildAccountPendingIntent(
         context: Context,
         accountId: String,
-        requestCodeOffset: Int
+        requestCodeOffset: Int,
+        openHome: Boolean = false
     ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_ACCOUNT_ID, accountId)
+            putExtra(EXTRA_OPEN_HOME, openHome)
         }
         return PendingIntent.getActivity(
             context,

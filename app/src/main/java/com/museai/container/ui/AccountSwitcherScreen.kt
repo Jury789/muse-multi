@@ -73,7 +73,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.museai.container.ApprovalAction
+import com.museai.container.ApprovalLogic
 import com.museai.container.BossCourier
+import com.museai.container.ProfileWorkStatus
 import com.museai.container.TestReport
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -89,6 +92,11 @@ fun AccountSwitcherScreen(
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
     courierUiState: CourierUiState? = null,
+    approvalCards: List<ApprovalCardUiState> = emptyList(),
+    approvalNotice: String? = null,
+    profileWorkStatus: Map<String, ProfileWorkStatus> = emptyMap(),
+    onApprovalDecision: (String, ApprovalAction) -> Unit = { _, _ -> },
+    onViewApprovalProfile: (String) -> Unit = {},
     onCancelCourier: () -> Unit = {},
     onDismissCourierPanel: () -> Unit = {},
     onViewCourierProfile: () -> Unit = {},
@@ -143,6 +151,11 @@ fun AccountSwitcherScreen(
                         courierRunning = courierRunning,
                         bossPromptInFlight = bossPromptInFlight,
                         courierUiState = courierUiState,
+                        approvalCards = approvalCards,
+                        approvalNotice = approvalNotice,
+                        profileWorkStatus = profileWorkStatus,
+                        onApprovalDecision = onApprovalDecision,
+                        onViewApprovalProfile = onViewApprovalProfile,
                         onCancelCourier = onCancelCourier,
                         onDismissCourierPanel = onDismissCourierPanel,
                         onViewCourierProfile = onViewCourierProfile,
@@ -312,6 +325,11 @@ private fun AccountsPage(
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
     courierUiState: CourierUiState? = null,
+    approvalCards: List<ApprovalCardUiState> = emptyList(),
+    approvalNotice: String? = null,
+    profileWorkStatus: Map<String, ProfileWorkStatus> = emptyMap(),
+    onApprovalDecision: (String, ApprovalAction) -> Unit = { _, _ -> },
+    onViewApprovalProfile: (String) -> Unit = {},
     onCancelCourier: () -> Unit = {},
     onDismissCourierPanel: () -> Unit = {},
     onViewCourierProfile: () -> Unit = {},
@@ -410,6 +428,8 @@ private fun AccountsPage(
                     }
                     AccountProfileCard(
                         account = boss,
+                        workStatus = profileWorkStatus[boss.id]
+                            ?: ProfileWorkStatus.IDLE,
                         isWarmInRam = boss.id in warmAccountIds,
                         hasSavedCookie = boss.id in cookieAccountIds,
                         maxOpens = maxOpens,
@@ -426,6 +446,36 @@ private fun AccountsPage(
                             onDismiss = onDismissCourierPanel,
                             onOpenResultUrl = onOpenResultUrl,
                             onCopyTestReport = onCopyTestReport
+                        )
+                    }
+                    approvalNotice?.let { notice ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MuseColors.TealBg,
+                            border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = notice,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MuseColors.Ink,
+                                modifier = Modifier.padding(
+                                    horizontal = 14.dp, vertical = 10.dp
+                                )
+                            )
+                        }
+                    }
+                    approvalCards.forEach { card ->
+                        ApprovalCardPanel(
+                            card = card,
+                            onDecision = { action ->
+                                onApprovalDecision(card.accountId, action)
+                            },
+                            onViewProfile = {
+                                onViewApprovalProfile(card.accountId)
+                            }
                         )
                     }
                     Surface(
@@ -687,6 +737,8 @@ private fun AccountsPage(
             ) { account ->
                 AccountProfileCard(
                     account = account,
+                    workStatus = profileWorkStatus[account.id]
+                        ?: ProfileWorkStatus.IDLE,
                     isWarmInRam = account.id in warmAccountIds,
                     hasSavedCookie = account.id in cookieAccountIds,
                     maxOpens = maxOpens,
@@ -1053,6 +1105,7 @@ private fun DarkPillFilterDock(
 @Composable
 private fun AccountProfileCard(
     account: MuseAccount,
+    workStatus: ProfileWorkStatus = ProfileWorkStatus.IDLE,
     isWarmInRam: Boolean,
     hasSavedCookie: Boolean,
     maxOpens: Int,
@@ -1142,6 +1195,7 @@ private fun AccountProfileCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        WorkStatusPill(status = workStatus)
                         StatusBadge(status = account.status)
 
                         if (account.unreadCount > 0) {
@@ -2142,6 +2196,186 @@ private fun CourierMonitorPanel(
             }
         )
     }
+}
+
+/**
+ * 1.3.6-bos — approval/permission card mirrored from a worker
+ * WebView onto the home panel. Shows the card's full text
+ * (expandable, never truncated away), the site, and the same
+ * three decisions with their original labels. "Selalu
+ * izinkan" asks once more, naming the site, so a permanent
+ * grant is never a stray tap. Decisions are forwarded to the
+ * real button in the profile; nothing is auto-approved.
+ */
+@Composable
+private fun ApprovalCardPanel(
+    card: ApprovalCardUiState,
+    onDecision: (ApprovalAction) -> Unit,
+    onViewProfile: () -> Unit
+) {
+    var expanded by remember(card.fingerprint) { mutableStateOf(false) }
+    var showAlwaysDialog by remember(card.fingerprint) {
+        mutableStateOf(false)
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MuseColors.PinkBg,
+        border = BorderStroke(1.5.dp, MuseColors.DangerRed),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "⚠ ${card.accountLabel} butuh izin",
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.ExtraBold
+                ),
+                color = MuseColors.Ink
+            )
+            if (card.site.isNotBlank()) {
+                Text(
+                    text = "Situs: ${card.site}",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.DangerRed
+                )
+            }
+            Text(
+                text = card.body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MuseColors.TextPrimary,
+                maxLines = if (expanded) Int.MAX_VALUE else 5,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (card.body.length > 120 ||
+                card.body.count { it == '\n' } > 4
+            ) {
+                Text(
+                    text = if (expanded) "Tutup rincian" else "Lihat rincian lengkap",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.TealInk,
+                    modifier = Modifier.clickable { expanded = !expanded }
+                )
+            }
+            if (card.actionInFlight) {
+                Text(
+                    text = "Memproses keputusan…",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = MuseColors.Ink
+                )
+            }
+            // Only actions the real card offers — never invent
+            // a permanent-allow button the card did not show.
+            listOf(
+                ApprovalAction.ONCE,
+                ApprovalAction.ALWAYS,
+                ApprovalAction.DENY
+            ).filter { it in card.buttonLabels }.forEach { action ->
+                val label = card.buttonLabels[action]
+                    ?: ApprovalLogic.canonicalLabel(action)
+                Surface(
+                    onClick = {
+                        if (!card.actionInFlight) {
+                            if (action == ApprovalAction.ALWAYS) {
+                                showAlwaysDialog = true
+                            } else {
+                                onDecision(action)
+                            }
+                        }
+                    },
+                    enabled = !card.actionInFlight,
+                    shape = RoundedCornerShape(12.dp),
+                    color = when (action) {
+                        ApprovalAction.ONCE -> MuseColors.Yellow
+                        ApprovalAction.ALWAYS -> MuseColors.SurfaceWhite
+                        ApprovalAction.DENY -> MuseColors.SurfaceWhite
+                    },
+                    border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.ExtraBold
+                        ),
+                        color = if (action == ApprovalAction.DENY) {
+                            MuseColors.DangerRed
+                        } else {
+                            MuseColors.Ink
+                        },
+                        maxLines = 2,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp, vertical = 10.dp
+                        )
+                    )
+                }
+            }
+            Surface(
+                onClick = onViewProfile,
+                shape = RoundedCornerShape(12.dp),
+                color = MuseColors.SurfaceWhite,
+                border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Lihat profil (${card.accountLabel})",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(
+                        horizontal = 12.dp, vertical = 10.dp
+                    )
+                )
+            }
+        }
+    }
+    if (showAlwaysDialog) {
+        ConfirmActionDialog(
+            title = "Selalu izinkan situs ini?",
+            message = buildString {
+                append("Mulai sekarang ")
+                append(card.accountLabel)
+                append(" boleh membagikan informasi ke ")
+                append(card.site.ifBlank { "situs pada kartu izin ini" })
+                append(" tanpa bertanya lagi, termasuk subdomainnya. ")
+                append("Keputusan ini permanen sampai diubah di pengaturan Muse.")
+            },
+            confirmLabel = card.buttonLabels[ApprovalAction.ALWAYS]
+                ?: ApprovalLogic.canonicalLabel(ApprovalAction.ALWAYS),
+            isDestructive = false,
+            onDismiss = { showAlwaysDialog = false },
+            onConfirm = {
+                showAlwaysDialog = false
+                onDecision(ApprovalAction.ALWAYS)
+            }
+        )
+    }
+}
+
+/** 1.3.6-bos — clear per-profile work status on the home card. */
+@Composable
+private fun WorkStatusPill(status: ProfileWorkStatus) {
+    val (bg, fg, dot) = when (status) {
+        ProfileWorkStatus.WORKING ->
+            Triple(MuseColors.YellowBg, MuseColors.YellowInk, "◐")
+        ProfileWorkStatus.WAITING_APPROVAL ->
+            Triple(MuseColors.PinkBg, MuseColors.DangerRed, "⚠")
+        ProfileWorkStatus.DONE ->
+            Triple(MuseColors.TealBg, MuseColors.TealInk, "✓")
+        ProfileWorkStatus.IDLE ->
+            Triple(MuseColors.CanvasBg, MuseColors.TextSecondary, "○")
+    }
+    CompactTagPill(text = "$dot ${status.label}", bg = bg, fg = fg)
 }
 
 @Composable

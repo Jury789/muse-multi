@@ -1,7 +1,10 @@
 package com.museai.container
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.app.DownloadManager
 import android.net.Uri as AndroidUri
 import android.content.Context
@@ -12,6 +15,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Display
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.widget.Toast
@@ -19,7 +24,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +67,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.coroutines.resume
 
 // "Hapus antrean" persistence: fingerprints of Boss replies whose
@@ -147,6 +162,34 @@ class MainActivity : ComponentActivity() {
     // restored to their target URL before the next driven use.
     private val displacedAccountIds = mutableSetOf<String>()
     private var bossInstructionInFlight by mutableStateOf(false)
+    // 1.3.5-bos — last safe composer diagnostic + last panel
+    // error, for the specific panel wording and Salin Laporan Tes.
+    private var lastComposerDiagnostic by mutableStateOf<ComposerDiagnostic?>(null)
+    private var lastComposerDiagnosticAtMs: Long = 0L
+    private var lastPanelError by mutableStateOf<String?>(null)
+    // M3 — driven-host renderer recreation: epoch in the host
+    // key forces a fresh WebView after renderer death (bounded
+    // per run); rendererDeadAccountId marks the profile whose
+    // renderer died past the bound so stages fail honestly and
+    // fast instead of waiting on a WebView that is gone.
+    private var drivenRenderEpoch by mutableIntStateOf(0)
+    private var rendererRecreatesThisRun = 0
+    private var rendererDeadAccountId by mutableStateOf<String?>(null)
+    // QC tahap 3 M3-1: profiles whose renderer died at ANY
+    // point in the current run/prompt, recorded from the FIRST
+    // death — not only past the recreate bound. A death after
+    // a verified send ends the wait delivered-ambiguous (task
+    // never re-queued); the per-profile epoch in
+    // MuseWebViewManager pinpoints deaths inside a stage.
+    // Reset at each run/prompt start.
+    private val rendererGoneThisRun = mutableSetOf<String>()
+    // QC3 minor 4: profile whose LAST composer-wait failure
+    // was actually caused by renderer death (dead past the
+    // bound, or died during that wait and never became
+    // ready). Wording uses this, not any death this run: a
+    // death that recreated cleanly must not mask a later
+    // login/wrong-host failure.
+    private var composerFailureRendererGoneId: String? = null
     private var bossInstructionJob: Job? = null
     private var templateTheme by mutableStateOf("")
     private var templateDuration by mutableIntStateOf(15)
@@ -200,6 +243,29 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (activeAccount == null) {
+                  Box(modifier = Modifier.fillMaxSize()) {
+                    // 1.3.5-bos — driven WebView host. While the
+                    // courier / Boss prompt runs and Ambri watches
+                    // from home, the driven profile's WebView stays
+                    // ATTACHED with a real full-screen layout
+                    // behind the opaque home UI (alpha 0, no touch,
+                    // no focus, hidden from accessibility). A
+                    // detached WebView has zero size, so Gemini's
+                    // composer/send button measure 0x0 and cannot
+                    // be found/clicked; attached+laid-out fixes
+                    // that without forcing the profile on screen.
+                    // Only the one driven profile is hosted; the
+                    // rest stay detached and paused (heat fix).
+                    val drivenAccount = accounts.firstOrNull {
+                        it.id in drivenAccountIds
+                    }
+                    if (drivenAccount != null &&
+                        (courierRunning || bossInstructionInFlight)
+                    ) {
+                        key(drivenAccount.id, drivenRenderEpoch) {
+                            DrivenWebViewHost(drivenAccount)
+                        }
+                    }
                     AccountSwitcherScreen(
                         accounts = accounts,
                         bossAccount = accounts.firstOrNull { it.isBoss },
@@ -215,6 +281,7 @@ class MainActivity : ComponentActivity() {
                                 courierUiState = null
                             }
                         },
+                        onCopyTestReport = { copyTestReport() },
                         onViewCourierProfile = { viewCourierProfile() },
                         onBossBusyAction = { bossBusyToast() },
                         onOpenResultUrl = { url, accountId ->
@@ -263,6 +330,7 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
+                  }
                 } else {
                     WebViewWorkspaceScreen(
                         activeAccount = activeAccount,
@@ -285,10 +353,7 @@ class MainActivity : ComponentActivity() {
                                     ).show()
                                 },
                                 onRendererGone = {
-                                    warmAccountIds = webViewManager.warmAccountIds
-                                    if (activeAccountId == account.id) {
-                                        webViewRenderEpoch++
-                                    }
+                                    handleRendererGone(account)
                                 },
                                 onShowFileChooser = ::launchFileChooser
                             ).also {
@@ -322,6 +387,259 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * 1.3.5-bos — attached-but-invisible host for the one driven
+     * WebView while Ambri monitors from home. Real layout (so
+     * the page viewport/composer/send button have real sizes),
+     * alpha 0 behind the opaque home UI, no touch/focus/
+     * accessibility. Leaving home for "Lihat profil" hands the
+     * same WebView to the workspace; onRelease must not remove
+     * it from the workspace if the workspace already adopted it
+     * (parent identity check), and must not pause it — the rest
+     * schedule / workspace own pausing.
+     */
+    @Composable
+    private fun DrivenWebViewHost(account: MuseAccount) {
+        val hostParent = remember(account.id) {
+            arrayOfNulls<ViewGroup>(1)
+        }
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                registerAccountCallbacks(account)
+                webViewManager.getOrCreateWebView(
+                    context = context,
+                    account = account,
+                    onProgressChanged = {},
+                    onUsageCaptured = { captured, isManual ->
+                        handleUsageCaptured(
+                            account.id, captured, showToast = isManual
+                        )
+                    },
+                    onUsageSyncFailed = {},
+                    onRendererGone = { handleRendererGone(account) },
+                    onShowFileChooser = ::launchFileChooser
+                ).also { webView ->
+                    warmAccountIds = webViewManager.warmAccountIds
+                    // A fresh WebView now exists for this profile:
+                    // it is no longer renderer-dead.
+                    if (rendererDeadAccountId == account.id) {
+                        rendererDeadAccountId = null
+                    }
+                    // Minor 9: record the first parent on attach,
+                    // so onRelease before the first update still
+                    // knows which parent is ours.
+                    webView.addOnAttachStateChangeListener(
+                        object : View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(v: View) {
+                                if (hostParent[0] == null) {
+                                    hostParent[0] = v.parent as? ViewGroup
+                                }
+                                v.removeOnAttachStateChangeListener(this)
+                            }
+                            override fun onViewDetachedFromWindow(v: View) {}
+                        }
+                    )
+                    applyDrivenHostStyle(webView)
+                    if (isAppForeground &&
+                        (webView.url.isNullOrBlank() ||
+                            webView.url == "about:blank")
+                    ) {
+                        webView.loadUrl(account.targetUrl)
+                    }
+                    webViewManager.resumeCourierWebView(account.id)
+                }
+            },
+            update = { webView ->
+                hostParent[0] = webView.parent as? ViewGroup
+                applyDrivenHostStyle(webView)
+                webViewManager.resumeCourierWebView(account.id)
+            },
+            onRelease = { webView ->
+                val parent = webView.parent as? ViewGroup
+                // Minor 9: hostParent still null means update
+                // never ran (released in the first frame); the
+                // workspace cannot have adopted it yet, so treat
+                // it as ours and clean up instead of leaking an
+                // invisible touch-blocked WebView.
+                if (parent == null || hostParent[0] == null ||
+                    parent === hostParent[0]
+                ) {
+                    parent?.removeView(webView)
+                    // Restore normal styling; getOrCreateWebView
+                    // also resets this when the workspace adopts
+                    // the view, so it can never open invisible.
+                    webView.alpha = 1f
+                    webView.isClickable = true
+                    webView.isFocusable = true
+                    webView.isFocusableInTouchMode = true
+                    webView.setOnTouchListener(null)
+                    webView.importantForAccessibility =
+                        View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    // Run finished at home: detaching fires the
+                    // manager's onPause, which could freeze
+                    // Gemini mid-reply before its TUGAS lines
+                    // queue. Resume for the existing grace window;
+                    // scheduleHomeWebViewRest pauses everything
+                    // once generation ends. Stage switches keep
+                    // courierRunning/bossInstructionInFlight true,
+                    // so the previous profile still pauses (heat).
+                    if (!courierRunning && !bossInstructionInFlight &&
+                        isAppForeground
+                    ) {
+                        webViewManager.resumeCourierWebView(account.id)
+                    }
+                }
+                // else: workspace already adopted this WebView;
+                // touching it here would detach/blank the
+                // visible profile. Leave it alone.
+            }
+        )
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun applyDrivenHostStyle(webView: android.webkit.WebView) {
+        webView.alpha = 0f
+        webView.isClickable = false
+        webView.isFocusable = false
+        webView.isFocusableInTouchMode = false
+        // M2: explicit touch blocker. Alpha 0 + not clickable
+        // alone lets taps through gaps in the home UI reach the
+        // invisible page (links/buttons under the panel). The
+        // listener is removed on workspace adoption
+        // (getOrCreateWebView / workspace update) and on release.
+        webView.setOnTouchListener { _, _ -> true }
+        // Drop native focus so a DOM focus left over from the
+        // workspace cannot keep the keyboard up over home. JS
+        // insert still works: ed.focus() in the page does not
+        // need native view focus, and the touch blocker above
+        // prevents tap-to-focus while driven.
+        webView.clearFocus()
+        webView.importantForAccessibility =
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    /**
+     * M3 — renderer death for [account]. Visible workspace:
+     * recreate via render epoch (existing behaviour). Driven
+     * profile during a run: recreate the driven host a bounded
+     * number of times; past the bound mark it renderer-dead so
+     * composer/worker waits abort with a specific honest error
+     * and the panel cancel stays usable. Idle profile: just
+     * refresh warm state; the next open recreates it.
+     */
+    private fun handleRendererGone(account: MuseAccount) {
+        warmAccountIds = webViewManager.warmAccountIds
+        // M3-1: record from the first death, driven or visible
+        // or idle. Stages snapshot the manager epoch, so a
+        // pre-send death that recreates cleanly does not poison
+        // a later stage; a post-send death is never lost just
+        // because recreation was still within the bound.
+        rendererGoneThisRun += account.id
+        if (activeAccountId == account.id) {
+            webViewRenderEpoch++
+            return
+        }
+        val driven = (courierRunning || bossInstructionInFlight) &&
+            account.id in drivenAccountIds
+        if (!driven) return
+        if (CourierLogic.shouldRecreateRenderer(rendererRecreatesThisRun)) {
+            rendererRecreatesThisRun++
+            drivenRenderEpoch++
+        } else {
+            rendererDeadAccountId = account.id
+        }
+    }
+
+    /** Composer failure wording with renderer-death context. */
+    private fun composerFailureFor(
+        profileId: String,
+        profileLabel: String,
+        isBoss: Boolean
+    ): String = TestReport.composerFailureMessage(
+        profileLabel, isBoss = isBoss,
+        diagnostic = lastComposerDiagnostic,
+        // QC3 minor 4: only a currently-dead renderer or a
+        // death that caused the last composer-wait failure
+        // counts for wording — not any death this run.
+        rendererGone = rendererDeadAccountId == profileId ||
+            composerFailureRendererGoneId == profileId
+    )
+
+    /** Record a diagnostic with its capture time (minor 5). */
+    private fun setComposerDiagnostic(diagnostic: ComposerDiagnostic?) {
+        lastComposerDiagnostic = diagnostic
+        lastComposerDiagnosticAtMs =
+            if (diagnostic == null) 0L else SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * 1.3.5-bos — "Salin Laporan Tes": safe clipboard report
+     * (version, time, session status, queue, panel stage/
+     * message/duration, last error, sanitised result links,
+     * last composer diagnostic). No password/cookie/token/
+     * chat content — see TestReport's safety contract.
+     */
+    @Suppress("DEPRECATION")
+    private fun copyTestReport() {
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull() ?: "1.3.5-bos"
+        val timeText = SimpleDateFormat(
+            "yyyy-MM-dd HH:mm:ss z", Locale.US
+        ).format(Date())
+        val ordered = accounts.sortedByDescending { it.isBoss }
+        val sessions = ordered.map { account ->
+            TestReport.sessionLine(
+                label = account.label,
+                statusLabel = account.status.label,
+                warm = account.id in webViewManager.warmAccountIds,
+                hasCookie = account.id in cookieAccountIds,
+                sessionExpired = account.sessionExpired
+            )
+        }
+        val panel = courierUiState
+        val durationSeconds = panel?.let {
+            val end = it.finishedAtElapsedMs
+                ?: SystemClock.elapsedRealtime()
+            ((end - it.startedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+        }
+        val report = TestReport.format(
+            versionName = versionName,
+            timeText = timeText,
+            sessions = sessions,
+            queueCount = bossPendingTasks.size,
+            completedCount = bossCompletedTasks.size,
+            stashedSummaryCount = stashedSummaryCount,
+            panelStage = panel?.stage?.label,
+            panelMessage = panel?.message,
+            panelDurationSeconds = durationSeconds,
+            panelRunning = panel?.running == true,
+            lastError = lastPanelError,
+            resultLinks = panel?.resultLinks?.map { it.url }
+                ?: emptyList(),
+            diagnostic = lastComposerDiagnostic,
+            diagnosticAgeSeconds = lastComposerDiagnostic?.let {
+                ((SystemClock.elapsedRealtime() -
+                    lastComposerDiagnosticAtMs) / 1000L).coerceAtLeast(0L)
+            }
+        )
+        val clipboard = getSystemService(
+            Context.CLIPBOARD_SERVICE
+        ) as? ClipboardManager
+        if (clipboard == null) {
+            Toast.makeText(
+                this, "Clipboard tidak tersedia.", Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText("Laporan Tes Muse Multi", report)
+        )
+        Toast.makeText(this, "Laporan tes disalin", Toast.LENGTH_SHORT)
+            .show()
     }
 
     override fun onResume() {
@@ -619,7 +937,9 @@ class MainActivity : ComponentActivity() {
      * regression). Opening a profile cancels the rest via the
      * activeAccountId check; returning home later pauses at once.
      */
-    private fun scheduleHomeWebViewRest() {
+    private fun scheduleHomeWebViewRest(
+        clearlyFailedOverride: Boolean? = null
+    ) {
         homeRestJob?.cancel()
         if (activeAccountId != null) {
             // Ambri is watching a profile: pause the others only,
@@ -632,6 +952,17 @@ class MainActivity : ComponentActivity() {
             // generating its reply (template replies can take
             // well over 45s; pausing mid-reply would stop TUGAS
             // from ever queueing). Bounded at ~10 minutes.
+            // Minor 10: a clearly FAILED run sent nothing Gemini
+            // could reply to, so it rests at the first check
+            // where generating is clearly false (capped even if
+            // unknown); completed/cancelled runs keep full grace.
+            // QC tahap 3 minor 1: callers whose final stage is
+            // only just being set pass clearlyFailed explicitly
+            // (the Boss-prompt finally used to schedule BEFORE
+            // setting FAILED, so grace never shortened); the
+            // stage read is the fallback for settled panels.
+            val clearlyFailed = clearlyFailedOverride
+                ?: (courierUiState?.stage == CourierStage.FAILED)
             var waitedMs = 0L
             while (waitedMs < 600_000L) {
                 delay(15_000L)
@@ -641,12 +972,19 @@ class MainActivity : ComponentActivity() {
                 ) {
                     return@launch
                 }
-                if (waitedMs < 45_000L) continue
+                if (waitedMs < CourierLogic.homeRestMinGraceMs(clearlyFailed)) {
+                    continue
+                }
                 val boss = accounts.firstOrNull { it.isBoss }
                 val generating = boss?.let {
                     isGeneratingStateSuspend(it.id, isBoss = true)
                 }
-                if (generating == false) break
+                if (CourierLogic.shouldRestHomeWebViews(
+                        clearlyFailed, waitedMs, generating
+                    )
+                ) {
+                    break
+                }
             }
             if (isAppForeground && activeAccountId == null &&
                 !courierRunning && !bossInstructionInFlight
@@ -680,6 +1018,14 @@ class MainActivity : ComponentActivity() {
             canCancel = canCancel && running,
             resultLinks = previous?.resultLinks ?: emptyList()
         )
+        if (!running && (stage == CourierStage.FAILED ||
+                stage == CourierStage.CANCELLED)
+        ) {
+            lastPanelError = message
+        }
+        if (!running && stage == CourierStage.COMPLETED) {
+            lastPanelError = null
+        }
     }
 
     private fun addCourierResultUrls(
@@ -964,12 +1310,7 @@ class MainActivity : ComponentActivity() {
                 handleUsageCaptured(account.id, captured, showToast = isManual)
             },
             onUsageSyncFailed = {},
-            onRendererGone = {
-                warmAccountIds = webViewManager.warmAccountIds
-                if (activeAccountId == account.id) {
-                    webViewRenderEpoch++
-                }
-            },
+            onRendererGone = { handleRendererGone(account) },
             onShowFileChooser = ::launchFileChooser
         )
         warmAccountIds = webViewManager.warmAccountIds
@@ -1096,6 +1437,13 @@ class MainActivity : ComponentActivity() {
         courierCancelRequested = false
         courierInterruptedByBackground = false
         courierUiState = null
+        // Minor 5: no stale error/diagnostic from a previous
+        // run may leak into this run's panel or report.
+        lastPanelError = null
+        setComposerDiagnostic(null)
+        rendererRecreatesThisRun = 0
+        rendererDeadAccountId = null
+        rendererGoneThisRun.clear()
         updateDrivenAccountIds(setOf(boss.id))
         updateCourierUiState(
             stage = CourierStage.SENDING_BOSS_PROMPT,
@@ -1107,27 +1455,36 @@ class MainActivity : ComponentActivity() {
         bossInstructionJob = lifecycleScope.launch {
             var promptDelivered = false
             var promptFailureMessage: String? = null
+            // Minor 1: ambiguous send may still get a Gemini
+            // reply, so home rest keeps full grace for it.
+            var promptAmbiguous = false
             try {
                 openDrivenAccount(boss)
                 if (!isAppForeground) return@launch
                 if (!waitForComposerReady(boss.id, isBoss = true)) {
-                    promptFailureMessage =
-                        "Kotak chat Gemini belum siap — coba lagi sebentar lagi."
+                    // 1.3.5-bos: specific, honest wording from
+                    // the captured diagnostic (login redirect /
+                    // wrong page / still loading / not detected /
+                    // JS silent). Nothing was typed or sent.
+                    promptFailureMessage = composerFailureFor(boss.id, boss.label, isBoss = true)
                     Toast.makeText(
                         this@MainActivity,
-                        "Kotak chat Gemini belum siap — coba lagi sebentar lagi.",
-                        Toast.LENGTH_SHORT
+                        promptFailureMessage,
+                        Toast.LENGTH_LONG
                     ).show()
                     return@launch
                 }
                 val existingComposer = readComposerTextSuspend(boss.id, isBoss = true)
                 if (existingComposer == null) {
-                    promptFailureMessage =
-                        "Kotak chat Gemini belum bisa dibaca — coba lagi sebentar lagi."
+                    captureComposerDiagnostic(
+                        boss.id, isBoss = true,
+                        attempts = lastComposerDiagnostic?.attempts ?: 0
+                    )
+                    promptFailureMessage = composerFailureFor(boss.id, boss.label, isBoss = true)
                     Toast.makeText(
                         this@MainActivity,
-                        "Kotak chat Gemini belum bisa dibaca — coba lagi sebentar lagi.",
-                        Toast.LENGTH_SHORT
+                        promptFailureMessage,
+                        Toast.LENGTH_LONG
                     ).show()
                     return@launch
                 }
@@ -1183,14 +1540,35 @@ class MainActivity : ComponentActivity() {
                         ).show()
                     }
                     else -> {
-                        promptFailureMessage = if (result in setOf(
+                        promptFailureMessage = when {
+                            result in setOf(
                                 "UNKNOWN_SEND_RESULT", "TIMEOUT"
-                            )
-                        ) {
-                            "Pengiriman ke Gemini tidak pasti ($result) — " +
-                                "cek chat Gemini dulu sebelum kirim ulang."
-                        } else {
-                            "Gagal kirim ke Gemini ($result) — buka Bos dan kirim manual."
+                            ) -> {
+                                promptAmbiguous = true
+                                "Pengiriman ke Gemini tidak pasti ($result) — " +
+                                    "cek chat Gemini dulu sebelum kirim ulang."
+                            }
+                            result == "INSERT_FAILED" ->
+                                // Minor 3: partial text may remain
+                                // in the composer (JS tries to clear
+                                // only its own insert, best effort);
+                                // say so and give the manual step
+                                // instead of a blind retry that
+                                // would hit COMPOSER_NOT_EMPTY.
+                                "Kotak chat Gemini terdeteksi, tapi teks " +
+                                    "tidak bisa dimasukkan utuh. Perintah " +
+                                    "belum terkirim dan sisa teks mungkin " +
+                                    "tertinggal di kotak chat — tap Lihat " +
+                                    "profil, hapus sisa teks itu manual, " +
+                                    "baru kirim lagi (jangan kirim ulang " +
+                                    "sebelum bersih). Tap Salin Laporan " +
+                                    "Tes bila masih gagal."
+                            result == "NO_INPUT" || result == "NO_WEBVIEW" ->
+                                composerFailureFor(boss.id, boss.label, isBoss = true)
+                            else ->
+                                "Gagal kirim ke Gemini ($result) — perintah " +
+                                    "belum terkirim. Tap Lihat profil untuk " +
+                                    "cek, atau Salin Laporan Tes."
                         }
                         Toast.makeText(
                             this@MainActivity,
@@ -1216,18 +1594,20 @@ class MainActivity : ComponentActivity() {
                 ).show()
             } finally {
                 bossInstructionInFlight = false
-                if (!courierRunning) {
-                    updateDrivenAccountIds(emptySet())
-                    scheduleHomeWebViewRest()
+                // Minor 1: final panel state FIRST, then rest
+                // scheduling with explicit clearlyFailed — the
+                // old order scheduled rest while the stage was
+                // still SENDING_BOSS_PROMPT, so a FAILED prompt
+                // never got the fast grace.
+                val finalStage = when {
+                    promptDelivered -> CourierStage.COMPLETED
+                    courierCancelRequested ||
+                        courierInterruptedByBackground ->
+                        CourierStage.CANCELLED
+                    else -> CourierStage.FAILED
                 }
                 updateCourierUiState(
-                    stage = when {
-                        promptDelivered -> CourierStage.COMPLETED
-                        courierCancelRequested ||
-                            courierInterruptedByBackground ->
-                            CourierStage.CANCELLED
-                        else -> CourierStage.FAILED
-                    },
+                    stage = finalStage,
                     message = if (promptDelivered) {
                         if (courierCancelRequested) {
                             "Perintah sudah terkirim ke Gemini sebelum " +
@@ -1242,6 +1622,17 @@ class MainActivity : ComponentActivity() {
                     activeAccount = boss,
                     running = false
                 )
+                if (!courierRunning) {
+                    updateDrivenAccountIds(emptySet())
+                    scheduleHomeWebViewRest(
+                        clearlyFailedOverride =
+                            CourierLogic.clearlyFailedForRest(
+                                finalStageIsFailed =
+                                    finalStage == CourierStage.FAILED,
+                                ambiguousSend = promptAmbiguous
+                            )
+                    )
+                }
             }
         }
     }
@@ -1394,6 +1785,11 @@ class MainActivity : ComponentActivity() {
         courierCancelRequested = false
         courierInterruptedByBackground = false
         courierUiState = null
+        lastPanelError = null
+        setComposerDiagnostic(null)
+        rendererRecreatesThisRun = 0
+        rendererDeadAccountId = null
+        rendererGoneThisRun.clear()
         webViewManager.evictProtectedAccountIds =
             setOf(boss.id) + workers.take(2).map { it.id }
         updateDrivenAccountIds(setOf(boss.id))
@@ -1451,7 +1847,7 @@ class MainActivity : ComponentActivity() {
                         "Aplikasi ke background — kurir dibatalkan, " +
                             "tugas tetap antre."
                     } else if (bossComposer == null) {
-                        "Kotak chat Gemini belum siap — kurir belum dijalankan."
+                        composerFailureFor(boss.id, boss.label, isBoss = true) + " Kurir belum dijalankan, tugas tetap antre."
                     } else {
                         "Kotak chat Gemini masih ada teks — tap Lihat profil, " +
                             "hapus dulu, baru jalankan kurir."
@@ -1601,11 +1997,11 @@ class MainActivity : ComponentActivity() {
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.FAILED,
-                            detail = "Kotak chat belum siap"
+                            detail = "Kotak chat tidak terdeteksi"
                         )
                         results += CourierResult(
                             task = task,
-                            resultText = "Kotak chat ${worker.label} belum siap.",
+                            resultText = composerFailureFor(worker.id, worker.label, isBoss = false),
                             delivered = false
                         )
                         continue
@@ -1687,12 +2083,34 @@ class MainActivity : ComponentActivity() {
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.FAILED,
-                            detail = "Gagal kirim ($sendResult)"
+                            detail = if (sendResult == "INSERT_FAILED") {
+                                "Teks tidak masuk utuh — cek kotak chat pekerja"
+                            } else {
+                                "Gagal kirim ($sendResult)"
+                            }
                         )
                         results += CourierResult(
                             task = task,
-                            resultText = "Tidak bisa kirim ke ${worker.label} " +
-                                "($sendResult — selector UNVERIFIED-LIVE).",
+                            resultText = if (sendResult == "INSERT_FAILED") {
+                                // Minor 3: nothing was sent, task
+                                // stays queued; partial text may
+                                // remain in the worker composer
+                                // and must be deleted manually
+                                // before the next run, or it blocks
+                                // with COMPOSER_NOT_EMPTY. Never
+                                // auto-resent on top of it.
+                                "Teks tugas tidak bisa dimasukkan utuh " +
+                                    "ke kotak chat ${worker.label} " +
+                                    "(INSERT_FAILED), jadi belum terkirim " +
+                                    "dan tugas tetap antre. Sisa teks " +
+                                    "mungkin tertinggal di kotak chat " +
+                                    "${worker.label} — buka profilnya, " +
+                                    "hapus sisa teks itu manual, baru " +
+                                    "jalankan kurir lagi."
+                            } else {
+                                "Tidak bisa kirim ke ${worker.label} " +
+                                    "($sendResult — selector UNVERIFIED-LIVE)."
+                            },
                             delivered = false
                         )
                         continue
@@ -1740,6 +2158,15 @@ class MainActivity : ComponentActivity() {
                             "ditunggu. Cek chat ${worker.label} untuk hasilnya.",
                         delivered = true
                     )
+                    // M3-1: snapshot the renderer epoch at wait
+                    // start (send already verified). ANY death
+                    // from here — first death included, not only
+                    // past the recreate bound — ends the wait
+                    // delivered-ambiguous below; the recreated
+                    // page is never used to conclude the task
+                    // was not delivered.
+                    val epochAtWaitStart =
+                        webViewManager.rendererEpoch(worker.id)
                     val reply = waitForWorkerReply(worker.id, baselineReply)
                     if (reply.isNotBlank()) {
                         updateCourierTaskUi(
@@ -1754,9 +2181,22 @@ class MainActivity : ComponentActivity() {
                             accountId = worker.id
                         )
                     }
-                    val stillGenerating = reply.isBlank() &&
+                    val rendererDied = CourierLogic.rendererDiedAfterSend(
+                        epochAtWaitStart = epochAtWaitStart,
+                        currentEpoch = webViewManager.rendererEpoch(worker.id),
+                        replyBlank = reply.isBlank()
+                    ) || (reply.isBlank() &&
+                        rendererDeadAccountId == worker.id)
+                    val stillGenerating = reply.isBlank() && !rendererDied &&
+                        worker.id in webViewManager.warmAccountIds &&
                         isGeneratingSuspend(worker.id, isBoss = false)
-                    if (stillGenerating) {
+                    if (rendererDied) {
+                        updateCourierTaskUi(
+                            taskIndex,
+                            CourierTaskStatus.DONE,
+                            detail = "Halaman pekerja mati — cek chat pekerja"
+                        )
+                    } else if (stillGenerating) {
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.DONE,
@@ -1773,6 +2213,12 @@ class MainActivity : ComponentActivity() {
                         task = task,
                         resultText = when {
                             reply.isNotBlank() -> reply
+                            rendererDied ->
+                                "Halaman ${worker.label} mati di tengah " +
+                                    "jalan (renderer WebView berhenti) " +
+                                    "setelah tugas terkirim. Tugas tidak " +
+                                    "diulang; cek chat ${worker.label} " +
+                                    "untuk hasil akhirnya."
                             stillGenerating ->
                                 "${worker.label} masih bekerja melewati " +
                                     "batas tunggu kurir. Tugas tidak " +
@@ -1781,7 +2227,11 @@ class MainActivity : ComponentActivity() {
                             else ->
                                 "(pekerja tidak membalas dalam batas waktu)"
                         },
-                        delivered = reply.isNotBlank() || stillGenerating
+                        // Renderer death after a verified send:
+                        // the task reached the worker, so it is
+                        // delivered and never re-sent (duplicate).
+                        delivered = reply.isNotBlank() || stillGenerating ||
+                            rendererDied
                     )
                 }
             } catch (e: CancellationException) {
@@ -1882,9 +2332,15 @@ class MainActivity : ComponentActivity() {
                                             "TIMEOUT"
                                         )
                                     ) {
-                                        // May already be in Gemini;
-                                        // treating it as sent avoids
-                                        // a duplicate summary.
+                                        // May already be in Gemini
+                                        // (incl. M3-1/M3-2: Gemini
+                                        // renderer died during summary
+                                        // verification, so the result
+                                        // is UNKNOWN, never SENT from
+                                        // the recreated page). Treating
+                                        // it as sent clears delivered
+                                        // tasks exactly once and avoids
+                                        // a duplicate summary / re-run.
                                         summarySent = true
                                         summaryAmbiguous = true
                                     }
@@ -2054,14 +2510,34 @@ class MainActivity : ComponentActivity() {
                                     Toast.LENGTH_LONG
                                 ).show()
                             } else {
-                                val failureMessage =
-                                    if (summaryResultCode == "COMPOSER_NOT_EMPTY") {
+                                val failureMessage = when {
+                                    summaryResultCode == "INSERT_FAILED" ->
+                                        // Minor 3: summary not sent,
+                                        // delivered results stay
+                                        // stashed (workers not re-run);
+                                        // partial summary text may
+                                        // remain in Gemini's composer.
+                                        "Ringkasan belum terkirim: teks tidak " +
+                                            "bisa dimasukkan utuh ke kotak " +
+                                            "chat Gemini dan sisa teks " +
+                                            "mungkin tertinggal di sana. " +
+                                            "Tap Lihat profil, hapus sisa " +
+                                            "teks itu manual, baru jalankan " +
+                                            "lagi — hasil pekerja tetap " +
+                                            "tersimpan dan tidak diulang."
+                                    summaryResultCode == "COMPOSER_NOT_EMPTY" ->
                                         "Ringkasan belum terkirim: kotak chat Gemini " +
                                             "masih ada teks. Hapus teks itu dulu — " +
                                             "jangan jalankan kurir lagi sebelum bersih."
-                                    } else {
-                                        "Ringkasan ke Bos gagal dikirim — tugas tetap tersimpan, coba lagi."
-                                    }
+                                    summaryResultCode.isEmpty() ->
+                                        // Composer never became ready.
+                                        composerFailureFor(boss.id, boss.label, isBoss = true) + " Ringkasan belum terkirim; " +
+                                            "hasil pekerja tetap tersimpan."
+                                    else ->
+                                        "Ringkasan ke Bos gagal dikirim " +
+                                            "($summaryResultCode) — tugas tetap " +
+                                            "tersimpan, coba lagi."
+                                }
                                 updateCourierUiState(
                                     stage = CourierStage.FAILED,
                                     message = failureMessage,
@@ -2088,29 +2564,268 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Wait (polling, up to 15s) until the chat composer exists in the
-     * warm WebView. Replaces the old fixed 2s delay.
+     * Wait (polling, up to 15s) until the chat composer exists in
+     * the warm WebView. Replaces the old fixed 2s delay.
+     *
+     * 1.3.5-bos: counts attempts and always leaves a safe
+     * [lastComposerDiagnostic] behind, so a failure can say
+     * exactly what happened (login page / wrong host / still
+     * loading / composer not detected / JS silent) instead of
+     * the old generic "belum siap". Per-attempt timeout is 2s:
+     * with JS on the main looper and the driven WebView attached
+     * in its host, a healthy page answers in milliseconds; 5s
+     * per poll only stretched the live failure to ~16s.
      */
     private suspend fun waitForComposerReady(profileId: String, isBoss: Boolean): Boolean {
+        // QC3 minor 4: relevance is judged per wait; snapshot
+        // the epoch so a death DURING this wait that never
+        // recovers to ready is the failure cause, while an
+        // earlier death is not.
+        if (composerFailureRendererGoneId == profileId) {
+            composerFailureRendererGoneId = null
+        }
+        val waitStartEpoch = webViewManager.rendererEpoch(profileId)
+        fun diedDuringWait(): Boolean =
+            CourierLogic.rendererEpochChanged(
+                waitStartEpoch,
+                webViewManager.rendererEpoch(profileId)
+            )
         val deadlineMs = SystemClock.elapsedRealtime() + 15_000L
+        var attempts = 0
+        var wrongHostPolls = 0
+        var previousHostPath = ""
+        // Minor 2: when the current wrong host+path started
+        // showing with no load in flight. Any URL change or
+        // loading state restarts the stability grace, so a
+        // recovery loadUrl / SSO hop cannot early-exit.
+        var wrongHostStableSinceMs = SystemClock.elapsedRealtime()
         while (SystemClock.elapsedRealtime() < deadlineMs) {
             // QC round 2 N1: this is a plain suspend fun on
             // ComponentActivity (not a CoroutineScope), so bare
             // `isActive` does not compile here — use the current
             // coroutine context instead.
-            if (!currentCoroutineContext().isActive) return false
+            if (!currentCoroutineContext().isActive) {
+                if (rendererDeadAccountId == profileId) {
+                    composerFailureRendererGoneId = profileId
+                }
+                captureComposerDiagnostic(profileId, isBoss, attempts)
+                return false
+            }
             // Backgrounded mid-wait (incl. the courier summary in
             // NonCancellable): stop polling instead of waking the
             // global JS timers via ensureWebViewAwake.
-            if (!isAppForeground) return false
-            if (isComposerReadySuspend(profileId, isBoss)) return true
-            delay(500L)
+            if (!isAppForeground) {
+                if (rendererDeadAccountId == profileId) {
+                    composerFailureRendererGoneId = profileId
+                }
+                captureComposerDiagnostic(profileId, isBoss, attempts)
+                return false
+            }
+            // M3: renderer dead past the recreate bound — fail
+            // now with the specific wording, not after 15s of
+            // polling a WebView that no longer exists. A first
+            // death within the bound recreates pre-send and the
+            // wait simply continues on the fresh page.
+            if (rendererDeadAccountId == profileId) {
+                composerFailureRendererGoneId = profileId
+                captureComposerDiagnostic(profileId, isBoss, attempts)
+                return false
+            }
+            attempts++
+            // Minor 9: each poll's timeout respects the overall
+            // 15s deadline instead of overshooting it by 2s.
+            val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0) break
+            if (isComposerReadySuspend(
+                    profileId, isBoss,
+                    timeoutMs = minOf(2_000L, remainingMs)
+                )
+            ) {
+                // Minor 4+8: one full JS diagnostic on success
+                // (readyState/visibility/tag/viewport), not just
+                // native state — but capped short (600ms, and
+                // never past the deadline) so a slow diagnostic
+                // cannot block a proven-ready composer. If it
+                // does not answer, keep the proven facts; the
+                // ready probe itself answered, so jsAnswered
+                // stays honest.
+                val diagRemainingMs =
+                    deadlineMs - SystemClock.elapsedRealtime()
+                // QC3 minor 3: patch from THIS capture's return
+                // value, never a reread of the shared global —
+                // a concurrent capture for another profile
+                // could otherwise be merged in as this one's.
+                val captured: ComposerDiagnostic? =
+                    if (diagRemainingMs > 150L) {
+                        captureComposerDiagnostic(
+                            profileId, isBoss, attempts,
+                            timeoutMs = minOf(600L, diagRemainingMs)
+                        )
+                    } else {
+                        // No time for a diagnostic: drop any
+                        // stale one so the patch below uses
+                        // native facts for THIS profile only.
+                        setComposerDiagnostic(null)
+                        null
+                    }
+                if (captured == null || captured.composerFound != true) {
+                    val label = accounts.firstOrNull { it.id == profileId }
+                        ?.label ?: profileId
+                    val native = runCatching {
+                        JSONObject(
+                            webViewManager.nativeDiagnosticJson(
+                                profileId, jsAnswered = true
+                            )
+                        )
+                    }.getOrNull()
+                    setComposerDiagnostic(
+                        ComposerDiagnostic(
+                            profileLabel = label,
+                            hostPath = captured?.hostPath
+                                ?.takeIf { it.isNotBlank() }
+                                ?: native?.optString("hostPath") ?: "",
+                            readyState = captured?.readyState ?: "",
+                            visibility = captured?.visibility ?: "",
+                            composerFound = true,
+                            composerTag = captured?.composerTag ?: "",
+                            attempts = attempts,
+                            jsAnswered = true,
+                            attached = captured?.attached
+                                ?: native?.optBoolean("attached"),
+                            webViewWidth = captured?.webViewWidth
+                                ?.takeIf { it > 0 }
+                                ?: native?.optInt("webViewWidth") ?: 0,
+                            webViewHeight = captured?.webViewHeight
+                                ?.takeIf { it > 0 }
+                                ?: native?.optInt("webViewHeight") ?: 0,
+                            viewportWidth = captured?.viewportWidth ?: 0,
+                            viewportHeight = captured?.viewportHeight ?: 0
+                        )
+                    )
+                }
+                composerFailureRendererGoneId = null
+                return true
+            }
+            // Minor 11 + QC tahap 3 minor 2: login/wrong host
+            // consistent across several polls AND stable (same
+            // host+path, no load in flight) for the grace period
+            // cannot grow a composer; exit early instead of
+            // burning the full 15s. A recovery loadUrl still
+            // navigating, or an SSO hop, resets both counters.
+            val hostPath = runCatching {
+                webViewManager.nativeHostPath(profileId)
+            }.getOrDefault("")
+            val pageLoading = webViewManager.isPageLoading(profileId)
+            val nowMs = SystemClock.elapsedRealtime()
+            if (pageLoading || hostPath != previousHostPath) {
+                wrongHostStableSinceMs = nowMs
+            }
+            wrongHostPolls = CourierLogic.nextWrongHostPolls(
+                previousHostPath = previousHostPath,
+                hostPath = hostPath,
+                isBoss = isBoss,
+                currentPolls = wrongHostPolls,
+                pageLoading = pageLoading
+            )
+            previousHostPath = hostPath
+            if (CourierLogic.shouldEarlyExitComposerWait(
+                    hostPath, isBoss, wrongHostPolls,
+                    stableWrongHostMs = nowMs - wrongHostStableSinceMs
+                )
+            ) {
+                composerFailureRendererGoneId = null
+                captureComposerDiagnostic(profileId, isBoss, attempts)
+                return false
+            }
+            val delayMs = minOf(
+                400L, deadlineMs - SystemClock.elapsedRealtime()
+            )
+            if (delayMs <= 0) break
+            delay(delayMs)
         }
+        // Timed out: renderer wording only if it died during
+        // THIS wait (or is dead past the bound) and the
+        // composer never became ready.
+        if (diedDuringWait() ||
+            rendererDeadAccountId == profileId
+        ) {
+            composerFailureRendererGoneId = profileId
+        }
+        captureComposerDiagnostic(profileId, isBoss, attempts)
         return false
     }
 
-    private suspend fun isComposerReadySuspend(profileId: String, isBoss: Boolean): Boolean =
-        withTimeoutOrNull(5_000L) {
+    /**
+     * Capture the safe diagnostic for [profileId] into
+     * [lastComposerDiagnostic]. JS page state when the page
+     * answers within 2s; native-only state (jsAnswered=false)
+     * when it does not, when backgrounded, or when cancelled.
+     * Never throws, never reads page text.
+     */
+    private suspend fun captureComposerDiagnostic(
+        profileId: String,
+        isBoss: Boolean,
+        attempts: Int,
+        // Minor 8: 1s default (was 2s) — a healthy page
+        // answers in milliseconds; diagnostics must not stretch
+        // every failure/success path. jsAnswered stays honest:
+        // a timed-out diagnostic records jsAnswered=false.
+        timeoutMs: Long = 1_000L
+    ): ComposerDiagnostic {
+        val label = accounts.firstOrNull { it.id == profileId }
+            ?.label ?: profileId
+        val jsonText = if (isAppForeground) {
+            composerDiagnosticsSuspend(profileId, isBoss, timeoutMs)
+        } else {
+            null
+        }
+        val obj = runCatching {
+            JSONObject(
+                jsonText ?: webViewManager.nativeDiagnosticJson(
+                    profileId, jsAnswered = false
+                )
+            )
+        }.getOrNull()
+        val diagnostic = ComposerDiagnostic(
+            profileLabel = label,
+            hostPath = obj?.optString("hostPath") ?: "",
+            readyState = obj?.optString("readyState") ?: "",
+            visibility = obj?.optString("visibility") ?: "",
+            composerFound = when {
+                obj == null || obj.isNull("composerFound") -> null
+                else -> obj.optBoolean("composerFound")
+            },
+            composerTag = obj?.optString("composerTag") ?: "",
+            attempts = attempts,
+            jsAnswered = obj?.optBoolean("jsAnswered") ?: false,
+            attached = obj?.optBoolean("attached"),
+            webViewWidth = obj?.optInt("webViewWidth") ?: 0,
+            webViewHeight = obj?.optInt("webViewHeight") ?: 0,
+            viewportWidth = obj?.optInt("innerWidth") ?: 0,
+            viewportHeight = obj?.optInt("innerHeight") ?: 0
+        )
+        setComposerDiagnostic(diagnostic)
+        return diagnostic
+    }
+
+    private suspend fun composerDiagnosticsSuspend(
+        profileId: String,
+        isBoss: Boolean,
+        timeoutMs: Long = 1_000L
+    ): String? = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.composerDiagnostics(profileId, isBoss) { json ->
+                if (cont.isActive) cont.resume(json)
+            }
+        }
+    }
+
+    private suspend fun isComposerReadySuspend(
+        profileId: String,
+        isBoss: Boolean,
+        timeoutMs: Long = 2_000L
+    ): Boolean =
+        withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 webViewManager.isComposerReady(profileId, isBoss) { ready ->
                     if (cont.isActive) cont.resume(ready)
@@ -2132,8 +2847,9 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun readComposerTextSuspend(
         profileId: String,
-        isBoss: Boolean
-    ): String? = withTimeoutOrNull(5_000L) {
+        isBoss: Boolean,
+        timeoutMs: Long = 5_000L
+    ): String? = withTimeoutOrNull(timeoutMs) {
         suspendCancellableCoroutine { cont ->
             webViewManager.readComposerText(profileId, isBoss) { text ->
                 if (cont.isActive) cont.resume(text)
@@ -2143,8 +2859,9 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun clickSendButtonSuspend(
         profileId: String,
-        isBoss: Boolean
-    ): String = withTimeoutOrNull(5_000L) {
+        isBoss: Boolean,
+        timeoutMs: Long = 5_000L
+    ): String = withTimeoutOrNull(timeoutMs) {
         suspendCancellableCoroutine { cont ->
             webViewManager.clickSendButton(profileId, isBoss) { result ->
                 if (cont.isActive) cont.resume(result)
@@ -2171,6 +2888,16 @@ class MainActivity : ComponentActivity() {
         baselineReply: String? = null
     ): String {
         if (!isAppForeground) return "NOT_SENT_BACKGROUND"
+        // QC tahap 3 M3-2: snapshot the renderer epoch before
+        // anything is typed. Any change during verification
+        // means the page that held the typed text died; the
+        // recreated page's empty composer must never prove
+        // SENT — the verdict degrades to UNKNOWN_SEND_RESULT
+        // (ambiguous: callers never duplicate-send on it).
+        val startEpoch = webViewManager.rendererEpoch(profileId)
+        fun epochChanged(): Boolean = CourierLogic.rendererEpochChanged(
+            startEpoch, webViewManager.rendererEpoch(profileId)
+        )
         val composerBefore = readComposerTextSuspend(profileId, isBoss)
             ?: return "NO_INPUT"
         if (composerBefore.isNotBlank()) return "COMPOSER_NOT_EMPTY"
@@ -2179,26 +2906,54 @@ class MainActivity : ComponentActivity() {
         val wasGenerating = isGeneratingStateSuspend(profileId, isBoss)
 
         val typed = sendPromptSuspend(profileId, text, isBoss)
-        if (typed == "NO_INPUT" || typed == "NO_WEBVIEW" ||
-            typed == "COMPOSER_NOT_EMPTY"
-        ) {
+        if (CourierLogic.isDefinitiveSendFailure(typed)) {
+            // The page that answered definitively did not click
+            // send (no input / not empty / insert failed), even
+            // if it died right after answering.
             return typed
         }
-        // TIMEOUT / "" (JS error) may still have typed+clicked
-        // late; the proof rules below decide, never the code alone.
+        if (epochChanged()) return "UNKNOWN_SEND_RESULT"
+        // M1: TYPED_* is returned only after the JS verified
+        // the full text in the composer and clicked/entered, so
+        // it is typed evidence from the start — Gemini may empty
+        // the composer before the first 150ms poll, and that
+        // empty composer then proves SENT instead of degrading
+        // to UNKNOWN_SEND_RESULT. TIMEOUT / "" are not evidence:
+        // the proof rules below decide those, never the code.
+        // M3-2: typed evidence is valid only while the epoch is
+        // unchanged; epochChanged() checks guard every SENT.
         val sentProbe = text.trim().replace(Regex("\\s+"), " ").take(60)
-        var typedConfirmed = false
+        var typedConfirmed = CourierLogic.typedEvidenceFromJsResult(typed)
         val deadlineMs = SystemClock.elapsedRealtime() + 8_000L
         var clickRetries = 0
         var lastClickMs = SystemClock.elapsedRealtime()
         var firstPoll = true
         while (SystemClock.elapsedRealtime() < deadlineMs) {
-            if (!currentCoroutineContext().isActive) return "TYPED_NOT_SENT"
-            if (!isAppForeground) return "TYPED_NOT_SENT"
-            delay(if (firstPoll) 150L else 500L)
+            // QC3 M-2: epoch change outranks cancel/background.
+            CourierLogic.verificationAbortResult(
+                epochChanged = epochChanged(),
+                cancelledOrBackground =
+                    !currentCoroutineContext().isActive ||
+                        !isAppForeground
+            )?.let { return it }
+            // Minor 9: delay and every poll timeout respect the
+            // overall 8s verification deadline.
+            val delayMs = minOf(
+                if (firstPoll) 150L else 500L,
+                deadlineMs - SystemClock.elapsedRealtime()
+            )
+            if (delayMs <= 0) break
+            delay(delayMs)
             firstPoll = false
-            if (!isAppForeground) return "TYPED_NOT_SENT"
-            val composer = readComposerTextSuspend(profileId, isBoss)
+            CourierLogic.verificationAbortResult(
+                epochChanged(), !isAppForeground
+            )?.let { return it }
+            var remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0) break
+            val composer = readComposerTextSuspend(
+                profileId, isBoss, timeoutMs = minOf(5_000L, remainingMs)
+            )
+            if (epochChanged()) return "UNKNOWN_SEND_RESULT"
             val composerNormalised = composer
                 ?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
             if (composerNormalised.isNotEmpty() &&
@@ -2212,16 +2967,34 @@ class MainActivity : ComponentActivity() {
                 // Empty composer is proof only with corroboration:
                 // text was seen typed, or generation/reply newly
                 // started. Empty alone could be a rejected insert.
+                if (epochChanged()) return "UNKNOWN_SEND_RESULT"
                 if (typedConfirmed) return "SENT"
-                if (!isAppForeground) return "TYPED_NOT_SENT"
+                CourierLogic.verificationAbortResult(
+                    epochChanged(), !isAppForeground
+                )?.let { return it }
+                remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0) break
                 if (wasGenerating == false &&
-                    isGeneratingStateSuspend(profileId, isBoss) == true
+                    isGeneratingStateSuspend(
+                        profileId, isBoss,
+                        timeoutMs = minOf(5_000L, remainingMs)
+                    ) == true
                 ) {
+                    if (epochChanged()) return "UNKNOWN_SEND_RESULT"
                     return "SENT"
                 }
+                if (epochChanged()) return "UNKNOWN_SEND_RESULT"
                 if (wasGenerating == false && baselineReply != null) {
-                    if (!isAppForeground) return "TYPED_NOT_SENT"
-                    val reply = readReplyOrNullSuspend(profileId, isBoss)
+                    CourierLogic.verificationAbortResult(
+                        epochChanged(), !isAppForeground
+                    )?.let { return it }
+                    remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+                    if (remainingMs <= 0) break
+                    val reply = readReplyOrNullSuspend(
+                        profileId, isBoss,
+                        timeoutMs = minOf(10_000L, remainingMs)
+                    )
+                    if (epochChanged()) return "UNKNOWN_SEND_RESULT"
                     if (!reply.isNullOrBlank() && reply != baselineReply) {
                         return "SENT"
                     }
@@ -2234,38 +3007,47 @@ class MainActivity : ComponentActivity() {
             if (typedConfirmed &&
                 composerNormalised.contains(sentProbe) &&
                 clickRetries < 2 && nowMs - lastClickMs >= 1_500L &&
-                isAppForeground
+                isAppForeground && !epochChanged()
             ) {
                 clickRetries++
                 lastClickMs = nowMs
-                clickSendButtonSuspend(profileId, isBoss)
+                val clickRemainingMs = deadlineMs - nowMs
+                if (clickRemainingMs > 0) {
+                    clickSendButtonSuspend(
+                        profileId, isBoss,
+                        timeoutMs = minOf(5_000L, clickRemainingMs)
+                    )
+                }
+                if (epochChanged()) return "UNKNOWN_SEND_RESULT"
             }
         }
-        if (!isAppForeground) return "TYPED_NOT_SENT"
-        val finalComposer = readComposerTextSuspend(profileId, isBoss)
-        return when {
-            finalComposer != null && finalComposer.isBlank() && typedConfirmed ->
-                "SENT"
-            finalComposer != null && finalComposer.isNotBlank() ->
-                "TYPED_NOT_SENT"
-            else -> "UNKNOWN_SEND_RESULT"
-        }
+        CourierLogic.verificationAbortResult(
+            epochChanged(), !isAppForeground
+        )?.let { return it }
+        // Bounded final check (minor 9): 1s, not another 5s
+        // past the verification deadline.
+        val finalComposer = readComposerTextSuspend(
+            profileId, isBoss, timeoutMs = 1_000L
+        )
+        return CourierLogic.verifiedSendResult(
+            epochChanged = epochChanged(),
+            typedConfirmed = typedConfirmed,
+            finalComposerBlank = finalComposer?.isBlank()
+        )
     }
 
     /** Generating state, or null when unknown (never proof of send). */
     private suspend fun isGeneratingStateSuspend(
         profileId: String,
-        isBoss: Boolean
-    ): Boolean? = withTimeoutOrNull(5_000L) {
+        isBoss: Boolean,
+        timeoutMs: Long = 5_000L
+    ): Boolean? = withTimeoutOrNull(timeoutMs) {
         suspendCancellableCoroutine { cont ->
             webViewManager.isGeneratingState(profileId, isBoss) { generating ->
                 if (cont.isActive) cont.resume(generating)
             }
         }
     }
-
-    private suspend fun readReplySuspend(profileId: String, isBoss: Boolean): String =
-        readReplyOrNullSuspend(profileId, isBoss) ?: ""
 
     /**
      * Nullable reply read: null means the JS callback never fired
@@ -2275,8 +3057,12 @@ class MainActivity : ComponentActivity() {
      * baseline", not as an empty baseline, or the stale-accept
      * window reopens.
      */
-    private suspend fun readReplyOrNullSuspend(profileId: String, isBoss: Boolean): String? =
-        withTimeoutOrNull(10_000L) {
+    private suspend fun readReplyOrNullSuspend(
+        profileId: String,
+        isBoss: Boolean,
+        timeoutMs: Long = 10_000L
+    ): String? =
+        withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 webViewManager.readLastReplyText(profileId, isBoss) { text ->
                     if (cont.isActive) cont.resume(text)
@@ -2284,8 +3070,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    private suspend fun isGeneratingSuspend(profileId: String, isBoss: Boolean): Boolean =
-        withTimeoutOrNull(10_000L) {
+    private suspend fun isGeneratingSuspend(
+        profileId: String,
+        isBoss: Boolean,
+        timeoutMs: Long = 10_000L
+    ): Boolean =
+        withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 webViewManager.isGenerating(profileId, isBoss) { generating ->
                     if (cont.isActive) cont.resume(generating)
@@ -2335,24 +3125,78 @@ class MainActivity : ComponentActivity() {
         var postSendSeeded: Boolean = baseline != null
         var lastText = baseline ?: ""
         var stablePolls = 0
+        var missingWebViewPolls = 0
         val startMs = SystemClock.elapsedRealtime()
         var deadlineMs = startMs + 180_000L
+        val hardDeadlineMs = startMs + 600_000L
+        // QC tahap 3 M3-1: the send was already verified when
+        // this wait starts. Snapshot the renderer epoch; ANY
+        // death from here (first death included) ends the wait
+        // immediately and the caller records the task
+        // delivered-ambiguous — never re-queued, and the
+        // recreated page's blank reply is never read as
+        // "not delivered".
+        val startEpoch = webViewManager.rendererEpoch(workerId)
+        fun epochChanged(): Boolean = CourierLogic.rendererEpochChanged(
+            startEpoch, webViewManager.rendererEpoch(workerId)
+        )
         while (SystemClock.elapsedRealtime() < deadlineMs) {
             // QC round 2 N1: plain suspend fun — see
             // waitForComposerReady for why bare `isActive` is wrong here.
             if (!currentCoroutineContext().isActive) return ""
-            delay(2000L)
-            val text = readReplySuspend(workerId, isBoss = false)
-            val generating = isGeneratingSuspend(workerId, isBoss = false)
+            if (epochChanged()) return ""
+            // Minor 9: delay respects the current deadline.
+            val delayMs = minOf(
+                2_000L, deadlineMs - SystemClock.elapsedRealtime()
+            )
+            if (delayMs <= 0) break
+            delay(delayMs)
+            if (epochChanged()) return ""
+            // M3: no warm WebView means isGenerating reports
+            // "true" (unknown) forever and this wait would burn
+            // ~10 minutes. Allow a few polls for a bounded
+            // renderer recreation, then give up honestly.
+            if (workerId !in webViewManager.warmAccountIds) {
+                missingWebViewPolls++
+                if (missingWebViewPolls >= 3 ||
+                    rendererDeadAccountId == workerId
+                ) {
+                    return ""
+                }
+                continue
+            }
+            missingWebViewPolls = 0
+            // Minor 9: poll reads are capped by the time left
+            // to the current deadline (and the 10-minute hard
+            // cap), instead of each overshooting by up to 10s.
+            var remainingMs = minOf(
+                deadlineMs, hardDeadlineMs
+            ) - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0) break
+            val text = readReplyOrNullSuspend(
+                workerId, isBoss = false,
+                timeoutMs = minOf(10_000L, remainingMs)
+            ) ?: ""
+            if (epochChanged()) return ""
+            remainingMs = hardDeadlineMs - SystemClock.elapsedRealtime()
+            if (remainingMs <= 0) break
+            val generating = isGeneratingSuspend(
+                workerId, isBoss = false,
+                timeoutMs = minOf(10_000L, remainingMs)
+            )
+            if (epochChanged()) return ""
             // Render tasks (MP4) can take far over 180s: keep
             // waiting while the worker is still generating, up
             // to ~10 minutes, instead of declaring failure and
             // duplicating the task on the next run.
             if (generating &&
                 SystemClock.elapsedRealtime() + 10_000L >= deadlineMs &&
-                SystemClock.elapsedRealtime() < startMs + 600_000L
+                SystemClock.elapsedRealtime() < hardDeadlineMs
             ) {
-                deadlineMs = SystemClock.elapsedRealtime() + 60_000L
+                deadlineMs = minOf(
+                    SystemClock.elapsedRealtime() + 60_000L,
+                    hardDeadlineMs
+                )
             }
             if (!postSendSeeded) {
                 postSendBaseline = text

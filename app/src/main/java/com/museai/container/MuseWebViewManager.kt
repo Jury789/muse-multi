@@ -35,6 +35,41 @@ class MuseWebViewManager {
     @Volatile
     var appForeground: Boolean = true
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 1.3.5-bos ROOT-CAUSE FIX. Every courier JS entry point used
+     * to run via `webView.post { evaluateJavascript(...) }`.
+     * View.post() on a DETACHED view does not run: Android queues
+     * the runnable until the view attaches again. From the home
+     * panel the driven WebView is detached (workspace onRelease
+     * removed it), so isComposerReady callbacks never fired,
+     * each poll burned its 5s timeout, and after ~16s the panel
+     * reported "Kotak chat Gemini belum siap" with nothing typed
+     * (live 2026-12-13) — even though the same send worked while
+     * the profile was visible/guided. All WebView work must go
+     * through the main looper instead, never View.post.
+     */
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    /** Evaluate JS on the main thread, attached or not. */
+    private fun evalJs(
+        webView: WebView,
+        js: String,
+        onRawResult: (String?) -> Unit
+    ) {
+        runOnMain {
+            ensureWebViewAwake(webView)
+            webView.evaluateJavascript(js) { raw -> onRawResult(raw) }
+        }
+    }
+
     /**
      * 1.3.4-bos — profiles the courier / Boss-prompt send is
      * actively driving. They must stay awake while Ambri watches
@@ -58,7 +93,7 @@ class MuseWebViewManager {
 
     fun pauseWebView(accountId: String) {
         cachedWebViews[accountId]?.let { webView ->
-            runCatching { webView.onPause() }
+            runOnMain { runCatching { webView.onPause() } }
         }
     }
 
@@ -91,17 +126,44 @@ class MuseWebViewManager {
 
     fun loadUrlInProfile(accountId: String, url: String) {
         val webView = cachedWebViews[accountId] ?: return
-        ensureWebViewAwake(webView)
-        webView.post { webView.loadUrl(url) }
+        // Mark loading NOW, not at onPageStarted: the composer
+        // wait starts polling immediately and must not judge
+        // the old (wrong-host) page while this load is queued.
+        pageLoading[accountId] = true
+        runOnMain {
+            ensureWebViewAwake(webView)
+            webView.loadUrl(url)
+        }
     }
 
     /** Resume a warm WebView the courier drives off-screen. */
     fun resumeCourierWebView(accountId: String) {
         val webView = cachedWebViews[accountId] ?: return
-        ensureWebViewAwake(webView)
+        runOnMain { ensureWebViewAwake(webView) }
     }
 
     private val cachedWebViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
+
+    // QC tahap 3 M3-2: monotonic renderer epoch per profile,
+    // bumped the moment its WebView is destroyed for ANY reason
+    // (renderer gone, evict, close, reset). Send verification
+    // and the worker-reply wait snapshot it and treat any
+    // change as "the page that produced this evidence is gone"
+    // — a recreated page's empty composer can never prove SENT.
+    // Never reset: monotonic for the life of the process.
+    private val rendererEpochs = mutableMapOf<String, Int>()
+
+    fun rendererEpoch(profileId: String): Int =
+        rendererEpochs[profileId] ?: 0
+
+    // QC tahap 3 minor 2: page-load-in-flight per profile, so
+    // the composer wait never early-exits on a wrong host that
+    // is still navigating (recovery loadUrl away from a result
+    // link, SSO redirect hop back to the chat).
+    private val pageLoading = mutableMapOf<String, Boolean>()
+
+    fun isPageLoading(profileId: String): Boolean =
+        pageLoading[profileId] == true
     private val progressCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val usageCallbacks = mutableMapOf<String, (MuseUsageQuota, Boolean) -> Unit>()
     private val syncFailedCallbacks = mutableMapOf<String, () -> Unit>()
@@ -151,12 +213,10 @@ class MuseWebViewManager {
         val webView = cachedWebViews[accountId] ?: return false
         ensureWebViewAwake(webView)
         val safeId = JSONObject.quote(testId)
-        webView.post {
-            webView.evaluateJavascript(
-                "(function(){var el=document.querySelector('[data-testid='+$safeId+']');if(el){el.click();return true;}return false;})()",
-                null
-            )
-        }
+        evalJs(
+            webView,
+            "(function(){var el=document.querySelector('[data-testid='+$safeId+']');if(el){el.click();return true;}return false;})()"
+        ) { }
         return true
     }
 
@@ -190,15 +250,10 @@ class MuseWebViewManager {
             onResult("NO_WEBVIEW")
             return
         }
-        ensureWebViewAwake(webView)
         val promptJson = JSONObject.quote(text)
-        val js = if (isBoss) GEMINI_SEND_JS.replace("__PROMPT_JSON__", promptJson)
-        else MUSE_SEND_JS.replace("__PROMPT_JSON__", promptJson)
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(decodeJsString(raw))
-            }
-        }
+        val js = if (isBoss) GeminiComposerJs.sendJs(promptJson)
+        else MuseComposerJs.sendJs(promptJson)
+        evalJs(webView, js) { raw -> onResult(decodeJsString(raw)) }
     }
 
     /**
@@ -215,13 +270,8 @@ class MuseWebViewManager {
             onResult("")
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_LAST_REPLY_JS else MUSE_LAST_REPLY_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(decodeJsString(raw))
-            }
-        }
+        val js = if (isBoss) GEMINI_LAST_REPLY_JS else MuseComposerJs.replyJs()
+        evalJs(webView, js) { raw -> onResult(decodeJsString(raw)) }
     }
 
     /**
@@ -241,10 +291,8 @@ class MuseWebViewManager {
             onResult(true)
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MUSE_IS_GENERATING_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
+        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MuseComposerJs.generatingJs()
+        evalJs(webView, js) { raw ->
                 // QC round 2 item 22: only an explicit "false"
                 // means "not generating". A null callback (page
                 // not ready, JS error) or any other value is
@@ -252,7 +300,6 @@ class MuseWebViewManager {
                 // generating — otherwise the wait loop would take
                 // a half-written reply as finished.
                 onResult(raw?.trim() != "false")
-            }
         }
     }
 
@@ -273,18 +320,15 @@ class MuseWebViewManager {
             onResult(null)
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MUSE_IS_GENERATING_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(
-                    when (raw?.trim()) {
-                        "true" -> true
-                        "false" -> false
-                        else -> null
-                    }
-                )
-            }
+        val js = if (isBoss) GEMINI_IS_GENERATING_JS else MuseComposerJs.generatingJs()
+        evalJs(webView, js) { raw ->
+            onResult(
+                when (raw?.trim()) {
+                    "true" -> true
+                    "false" -> false
+                    else -> null
+                }
+            )
         }
     }
 
@@ -303,13 +347,9 @@ class MuseWebViewManager {
             onResult(false)
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_COMPOSER_READY_JS else MUSE_COMPOSER_READY_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(raw?.trim() == "true")
-            }
-        }
+        val js = if (isBoss) GeminiComposerJs.readyJs()
+        else MuseComposerJs.readyJs()
+        evalJs(webView, js) { raw -> onResult(raw?.trim() == "true") }
     }
 
     /**
@@ -330,10 +370,9 @@ class MuseWebViewManager {
             onResult(null)
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_COMPOSER_TEXT_JS else MUSE_COMPOSER_TEXT_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
+        val js = if (isBoss) GeminiComposerJs.textJs()
+        else MuseComposerJs.textJs()
+        evalJs(webView, js) { raw ->
                 // The JS returns null when no composer exists and a
                 // string (possibly "") otherwise; evaluateJavascript
                 // JSON-encodes strings, so a bare "null" is distinct.
@@ -342,7 +381,6 @@ class MuseWebViewManager {
                 } else {
                     onResult(decodeJsString(raw))
                 }
-            }
         }
     }
 
@@ -364,13 +402,88 @@ class MuseWebViewManager {
             onResult("NO_WEBVIEW")
             return
         }
-        ensureWebViewAwake(webView)
-        val js = if (isBoss) GEMINI_CLICK_SEND_JS else MUSE_CLICK_SEND_JS
-        webView.post {
-            webView.evaluateJavascript(js) { raw ->
-                onResult(decodeJsString(raw))
+        val js = if (isBoss) GeminiComposerJs.clickSendJs()
+        else MuseComposerJs.clickSendJs()
+        evalJs(webView, js) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * 1.3.5-bos — safe composer diagnostics for the panel error
+     * and "Salin Laporan Tes": host+path (no query), readyState,
+     * visibility, composer found/tag, viewport, plus native
+     * attached/size. Never page text. [onResult] receives a
+     * JSON object string; jsAnswered=false when there is no
+     * warm WebView (the caller adds its own timeout case).
+     */
+    fun composerDiagnostics(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult(nativeDiagnosticJson(profileId, jsAnswered = false))
+            return
+        }
+        val js = if (isBoss) GeminiComposerJs.diagnosticsJs()
+        else MuseComposerJs.diagnosticsJs()
+        evalJs(webView, js) { raw ->
+            val page = runCatching {
+                JSONObject(decodeJsString(raw))
+            }.getOrNull()
+            if (page == null) {
+                onResult(nativeDiagnosticJson(profileId, jsAnswered = false))
+            } else {
+                page.put("jsAnswered", true)
+                page.put("attached", webView.isAttachedToWindow)
+                page.put("webViewWidth", webView.width)
+                page.put("webViewHeight", webView.height)
+                // Belt and braces: host+path only, even if the
+                // page JS ever returned more.
+                val hostPath = TestReport.sanitizeUrl(
+                    "https://" + page.optString("host") +
+                        page.optString("path")
+                )
+                page.put("hostPath", hostPath)
+                page.remove("host")
+                page.remove("path")
+                onResult(page.toString())
             }
         }
+    }
+
+    /**
+     * Native-only diagnostic JSON (no JS): used when the page
+     * never answered, so the report can still say whether the
+     * WebView was attached/sized and which host+path it was on.
+     * Must be called on the main thread (WebView getters).
+     */
+    fun nativeDiagnosticJson(profileId: String, jsAnswered: Boolean): String {
+        val webView = cachedWebViews[profileId]
+        return JSONObject().apply {
+            put("hostPath", TestReport.sanitizeUrl(webView?.url))
+            put("readyState", "")
+            put("visibility", "")
+            put("composerFound", JSONObject.NULL)
+            put("composerTag", "")
+            put("innerWidth", 0)
+            put("innerHeight", 0)
+            put("jsAnswered", jsAnswered)
+            put("attached", webView?.isAttachedToWindow ?: false)
+            put("webViewWidth", webView?.width ?: 0)
+            put("webViewHeight", webView?.height ?: 0)
+        }.toString()
+    }
+
+    /**
+     * Sanitised host+path of the warm WebView's current URL, or
+     * "" when there is none. Native-only (no JS), so the
+     * composer wait can spot a login/wrong-host page cheaply on
+     * every poll. Main thread only (WebView getter).
+     */
+    fun nativeHostPath(profileId: String): String {
+        val url = cachedWebViews[profileId]?.url ?: return ""
+        return TestReport.sanitizeUrl(url).takeIf { it != "-" } ?: ""
     }
 
     /** evaluateJavascript returns a JSON-encoded string; unwrap it. */
@@ -424,8 +537,20 @@ class MuseWebViewManager {
 
         cachedWebViews[account.id]?.let { existing ->
             (existing.parent as? ViewGroup)?.removeView(existing)
-            existing.post {
-                if (!appForeground) return@post
+            // Undo driven-host styling (1.3.5-bos): a WebView
+            // handed to the workspace must be visible/touchable;
+            // the driven host re-applies its styling in update.
+            existing.alpha = 1f
+            existing.isClickable = true
+            existing.isFocusable = true
+            existing.isFocusableInTouchMode = true
+            // M2: drop the driven-host touch blocker so the
+            // workspace WebView receives taps again.
+            existing.setOnTouchListener(null)
+            existing.importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            runOnMain {
+                if (!appForeground) return@runOnMain
                 existing.resumeTimers()
                 existing.onResume()
                 existing.requestLayout()
@@ -509,13 +634,31 @@ class MuseWebViewManager {
                     return true
                 }
 
+                override fun onPageStarted(
+                    view: WebView?,
+                    url: String?,
+                    favicon: android.graphics.Bitmap?
+                ) {
+                    super.onPageStarted(view, url, favicon)
+                    pageLoading[account.id] = true
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    pageLoading[account.id] = false
                     if (view == null || url.isNullOrBlank()) return
-                    // Tahap 1 — Boss: Gemini observer only on gemini.google.com.
-                    if (account.isBoss && url.contains("gemini.google.com", ignoreCase = true)) {
+                    // Tahap 1 — Boss: Gemini observer only on the
+                    // real Gemini host (exact or subdomain), never
+                    // on a look-alike URL containing the string.
+                    val host = runCatching { Uri.parse(url).host }
+                        .getOrNull()?.lowercase() ?: ""
+                    if (account.isBoss && (host == "gemini.google.com" ||
+                            host.endsWith(".gemini.google.com"))
+                    ) {
                         view.evaluateJavascript(GEMINI_OBSERVER_JS, null)
-                    } else if (!account.isBoss && url.contains("muse.ai", ignoreCase = true)) {
+                    } else if (!account.isBoss &&
+                        (host == "muse.ai" || host.endsWith(".muse.ai"))
+                    ) {
                         view.evaluateJavascript(USAGE_OBSERVER_JS, null)
                     }
                 }
@@ -524,8 +667,20 @@ class MuseWebViewManager {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    destroyWebView(account.id, clearCache = false)
-                    rendererGoneCallbacks[account.id]?.invoke()
+                    // M3: capture the callback first —
+                    // destroyWebView removes it from the map, so
+                    // looking it up afterwards always found null
+                    // and no host ever recreated the WebView.
+                    val callback = rendererGoneCallbacks[account.id]
+                    // M3-3: dedicated renderer-gone teardown —
+                    // detach from parent and destroy directly.
+                    // The normal destroyWebView path calls
+                    // stopLoading/loadUrl("about:blank")/
+                    // clearHistory/removeAllViews on a WebView
+                    // whose renderer is already dead, which is
+                    // exactly what must not be touched.
+                    destroyRendererGoneWebView(account.id)
+                    callback?.invoke()
                     return true
                 }
             }
@@ -671,9 +826,11 @@ class MuseWebViewManager {
     }
 
     private fun nudgeWebViewPaint(webView: WebView) {
-        webView.resumeTimers()
-        webView.onResume()
-        webView.post {
+        if (!appForeground) return
+        runOnMain {
+            if (!appForeground) return@runOnMain
+            webView.resumeTimers()
+            webView.onResume()
             webView.requestLayout()
             webView.invalidate()
             webView.evaluateJavascript(
@@ -704,7 +861,8 @@ class MuseWebViewManager {
         }
     }
 
-    fun destroyWebView(profileId: String, clearCache: Boolean = true) {
+    /** Drop every per-profile callback (shared by both destroys). */
+    private fun removeProfileCallbacks(profileId: String) {
         progressCallbacks.remove(profileId)
         usageCallbacks.remove(profileId)
         syncFailedCallbacks.remove(profileId)
@@ -715,7 +873,15 @@ class MuseWebViewManager {
         approvalsCallbacks.remove(profileId)
         scheduledTasksCallbacks.remove(profileId)
         bossReplyCallbacks.remove(profileId)
+        pageLoading.remove(profileId)
+    }
+
+    fun destroyWebView(profileId: String, clearCache: Boolean = true) {
+        removeProfileCallbacks(profileId)
         val webView = cachedWebViews.remove(profileId) ?: return
+        // M3-2: any destruction invalidates evidence gathered
+        // from this page (send verification / reply wait).
+        rendererEpochs[profileId] = rendererEpoch(profileId) + 1
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.loadUrl("about:blank")
@@ -724,6 +890,23 @@ class MuseWebViewManager {
             webView.clearCache(true)
         }
         webView.removeAllViews()
+        webView.destroy()
+    }
+
+    /**
+     * QC tahap 3 M3-3 — renderer-gone teardown ONLY. The
+     * renderer process is already dead, so the normal cleanup
+     * (stopLoading / loadUrl("about:blank") / clearHistory /
+     * removeAllViews) must NOT run on this WebView. Detach it
+     * from its parent and destroy it directly; the epoch bump
+     * invalidates any in-flight send/reply evidence, and the
+     * host recreates a fresh WebView for the profile.
+     */
+    fun destroyRendererGoneWebView(profileId: String) {
+        removeProfileCallbacks(profileId)
+        val webView = cachedWebViews.remove(profileId) ?: return
+        rendererEpochs[profileId] = rendererEpoch(profileId) + 1
+        (webView.parent as? ViewGroup)?.removeView(webView)
         webView.destroy()
     }
 
@@ -753,9 +936,11 @@ class MuseWebViewManager {
     }
 
     fun scanUsageNow(webView: WebView) {
-        ensureWebViewAwake(webView)
-        webView.evaluateJavascript(USAGE_OBSERVER_JS) {
-            webView.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(true)", null)
+        evalJs(webView, USAGE_OBSERVER_JS) {
+            evalJs(
+                webView,
+                "window.__museSyncUsageNow && window.__museSyncUsageNow(true)"
+            ) { }
         }
     }
 
@@ -843,15 +1028,12 @@ class MuseWebViewManager {
         }
 
         private fun postToWebView(block: () -> Unit) {
-            val webView = cachedWebViews[accountId]
-            if (webView != null) {
-                webView.post(block)
-            } else {
-                // Evicted WebView: still deliver on the main
-                // thread, never on the JS bridge thread (queue
-                // state is Compose state).
-                Handler(Looper.getMainLooper()).post(block)
-            }
+            // 1.3.5-bos: always the main looper. webView.post on
+            // a detached driven WebView would queue the Boss
+            // reply until re-attach, so TUGAS from a template
+            // sent at home might never queue. Never deliver on
+            // the JS bridge thread (queue state is Compose state).
+            mainHandler.post(block)
         }
     }
 
@@ -870,231 +1052,22 @@ class MuseWebViewManager {
         // Muse observer already in this app reads assistant messages via
         // [aria-label*="Assistant message"] / [data-testid*="assistant-message"].
         //
-        // Gemini (gemini.google.com) — sources: gemini-worker skill +
-        // ai-roundtable / llm-god selector tables (input
-        // [aria-label="Enter a prompt for Gemini"], [contenteditable]
-        // [role="textbox"], div.ql-editor; send button[aria-label=
-        // "Send message"]; replies model-response / .model-response-text
-        // / message-content).
+        // Gemini (gemini.google.com) composer selectors live in
+        // GeminiComposerJs (1.3.5-bos: rich-textarea / ql-editor /
+        // contenteditable / textarea, ID + EN labels, hidden and
+        // search elements rejected, one finder shared by ready /
+        // read / send / click / diagnostics). Replies below:
+        // model-response / .model-response-text / message-content.
         // --------------------------------------------------------------
 
-        // Send-button finder shared shape (duplicated per site
-        // because these are plain JS strings): exact labels first
-        // ("Send message" / Indonesian "Kirim pesan" — live bug
-        // 2026-12-13: Gemini's UI on Ambri's phone is Indonesian,
-        // so the old button[aria-label*="Send"] never matched and
-        // the synthetic Enter did not submit), then send-ish
-        // classes/testids, preferring a visible enabled button
-        // near the composer so a stray "Kirim masukan" (feedback)
-        // button elsewhere on the page is not clicked.
-        private val MUSE_SEND_JS = """
-            (function(){
-              var root=document.querySelector('[data-hatch-composer-root]');
-              var ed=root?root.querySelector('textarea'):null;
-              if(!ed) ed=document.querySelector('textarea[aria-label="Message"]');
-              if(!ed) ed=document.querySelector('[data-lexical-editor="true"]');
-              if(!ed) ed=document.querySelector('textarea');
-              if(!ed) return 'NO_INPUT';
-              var existing=(typeof ed.value==='string'?ed.value:(ed.innerText||'')).trim();
-              if(existing) return 'COMPOSER_NOT_EMPTY';
-              ed.focus();
-              var isLexical = ed.getAttribute && ed.getAttribute('data-lexical-editor') === 'true';
-              if (isLexical || ed.isContentEditable) {
-                var ok=false;
-                try { ok=document.execCommand('insertText', false, __PROMPT_JSON__); } catch(e) { ok=false; }
-                if(!ok) return 'NO_INPUT';
-                ed.dispatchEvent(new Event('input',{bubbles:true}));
-                ed.dispatchEvent(new Event('change',{bubbles:true}));
-              } else {
-                try{
-                  var setter=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set;
-                  setter.call(ed,__PROMPT_JSON__);
-                }catch(e){ ed.value=__PROMPT_JSON__; }
-                ed.dispatchEvent(new Event('input',{bubbles:true}));
-                ed.dispatchEvent(new Event('change',{bubbles:true}));
-              }
-              function findSendButton(){
-                var sels=['button[aria-label="Send"]','button[aria-label="Kirim"]',
-                  'button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
-                  'button[data-testid*="send" i]','button.send-button'];
-                var edRect=ed.getBoundingClientRect();
-                var best=null,bestScore=-1;
-                for(var i=0;i<sels.length;i++){
-                  var nodes=document.querySelectorAll(sels[i]);
-                  for(var j=0;j<nodes.length;j++){
-                    var b=nodes[j];
-                    if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
-                    var r=b.getBoundingClientRect();
-                    if(r.width===0||r.height===0) continue;
-                    var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
-                    var score=(sels.length-i)*100000-dist;
-                    if(score>bestScore){bestScore=score;best=b;}
-                  }
-                }
-                return best;
-              }
-              var btn=findSendButton();
-              if(btn){
-                // The framework may enable/attach the real handler
-                // a beat after insertion; click now and again
-                // shortly after. The caller verifies the composer
-                // actually emptied before claiming SENT.
-                btn.click();
-                return 'TYPED_CLICK_SCHEDULED';
-              }
-              ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              ed.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              return 'TYPED_NO_BUTTON';
-            })()
-        """.trimIndent()
-
-        private val GEMINI_SEND_JS = """
-            (function(){
-              if(location.hostname!=='gemini.google.com') return 'NO_INPUT';
-              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
-                ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
-                ||document.querySelector('[contenteditable="true"][role="textbox"]')
-                ||document.querySelector('div.ql-editor[contenteditable="true"]')
-                ||document.querySelector('div.ql-editor');
-              if(!ed) return 'NO_INPUT';
-              if((ed.innerText||'').trim()) return 'COMPOSER_NOT_EMPTY';
-              ed.focus();
-              var inserted=false;
-              try{ inserted=document.execCommand('insertText',false,__PROMPT_JSON__); }
-              catch(e){ inserted=false; }
-              if(!inserted){
-                return 'NO_INPUT';
-              }
-              ed.dispatchEvent(new Event('input',{bubbles:true}));
-              ed.dispatchEvent(new Event('change',{bubbles:true}));
-              function findSendButton(){
-                var sels=['button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
-                  'button[aria-label="Send"]','button[aria-label="Kirim"]',
-                  'button.send-button','button[data-testid*="send" i]',
-                  'button[aria-label*="send message" i]','button[aria-label*="kirim pesan" i]'];
-                var edRect=ed.getBoundingClientRect();
-                var best=null,bestScore=-1;
-                for(var i=0;i<sels.length;i++){
-                  var nodes=document.querySelectorAll(sels[i]);
-                  for(var j=0;j<nodes.length;j++){
-                    var b=nodes[j];
-                    if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
-                    var r=b.getBoundingClientRect();
-                    if(r.width===0||r.height===0) continue;
-                    var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
-                    var score=(sels.length-i)*100000-dist;
-                    if(score>bestScore){bestScore=score;best=b;}
-                  }
-                }
-                return best;
-              }
-              var btn=findSendButton();
-              if(btn){
-                btn.click();
-                return 'TYPED_CLICK_SCHEDULED';
-              }
-              ed.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              ed.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true,cancelable:true}));
-              return 'TYPED_NO_BUTTON';
-            })()
-        """.trimIndent()
-
-        private val MUSE_COMPOSER_TEXT_JS = """
-            (function(){
-              var root=document.querySelector('[data-hatch-composer-root]');
-              var ed=root?root.querySelector('textarea'):null;
-              if(!ed) ed=document.querySelector('textarea[aria-label="Message"]');
-              if(!ed) ed=document.querySelector('[data-lexical-editor="true"]');
-              if(!ed) ed=document.querySelector('textarea');
-              if(!ed) return null;
-              if(typeof ed.value==='string') return ed.value;
-              return ed.innerText||'';
-            })()
-        """.trimIndent()
-
-        private val GEMINI_COMPOSER_TEXT_JS = """
-            (function(){
-              if(location.hostname!=='gemini.google.com') return null;
-              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
-                ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
-                ||document.querySelector('[contenteditable="true"][role="textbox"]')
-                ||document.querySelector('div.ql-editor[contenteditable="true"]')
-                ||document.querySelector('div.ql-editor');
-              if(!ed) return null;
-              return ed.innerText||'';
-            })()
-        """.trimIndent()
-
-        private val MUSE_CLICK_SEND_JS = """
-            (function(){
-              var root=document.querySelector('[data-hatch-composer-root]');
-              var ed=root?root.querySelector('textarea'):null;
-              if(!ed) ed=document.querySelector('textarea[aria-label="Message"], [data-lexical-editor="true"], textarea');
-              var sels=['button[aria-label="Send"]','button[aria-label="Kirim"]',
-                'button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
-                'button[data-testid*="send" i]','button.send-button'];
-              var edRect=ed?ed.getBoundingClientRect():{top:0,left:0};
-              var best=null,bestScore=-1;
-              for(var i=0;i<sels.length;i++){
-                var nodes=document.querySelectorAll(sels[i]);
-                for(var j=0;j<nodes.length;j++){
-                  var b=nodes[j];
-                  if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
-                  var r=b.getBoundingClientRect();
-                  if(r.width===0||r.height===0) continue;
-                  var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
-                  var score=(sels.length-i)*100000-dist;
-                  if(score>bestScore){bestScore=score;best=b;}
-                }
-              }
-              if(!best) return 'NO_BUTTON';
-              best.click();
-              return 'CLICKED';
-            })()
-        """.trimIndent()
-
-        private val GEMINI_CLICK_SEND_JS = """
-            (function(){
-              if(location.hostname!=='gemini.google.com') return 'NO_BUTTON';
-              var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
-                ||document.querySelector('[contenteditable="true"][role="textbox"]')
-                ||document.querySelector('div.ql-editor');
-              var sels=['button[aria-label="Send message"]','button[aria-label="Kirim pesan"]',
-                'button[aria-label="Send"]','button[aria-label="Kirim"]',
-                'button.send-button','button[data-testid*="send" i]',
-                'button[aria-label*="send message" i]','button[aria-label*="kirim pesan" i]'];
-              var edRect=ed?ed.getBoundingClientRect():{top:0,left:0};
-              var best=null,bestScore=-1;
-              for(var i=0;i<sels.length;i++){
-                var nodes=document.querySelectorAll(sels[i]);
-                for(var j=0;j<nodes.length;j++){
-                  var b=nodes[j];
-                  if(b.disabled||b.getAttribute('aria-disabled')==='true') continue;
-                  var r=b.getBoundingClientRect();
-                  if(r.width===0||r.height===0) continue;
-                  var dist=Math.abs(r.top-edRect.top)+Math.abs(r.left-edRect.left);
-                  var score=(sels.length-i)*100000-dist;
-                  if(score>bestScore){bestScore=score;best=b;}
-                }
-              }
-              if(!best) return 'NO_BUTTON';
-              best.click();
-              return 'CLICKED';
-            })()
-        """.trimIndent()
-
-        private val MUSE_LAST_REPLY_JS = """
-            (function(){
-              var nodes=document.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i], [data-message-item][data-message-role="assistant"]');
-              if(!nodes.length) return '';
-              var last=nodes[nodes.length-1];
-              return last.innerText ? last.innerText.trim() : '';
-            })()
-        """.trimIndent()
+        // Composer/send finders live in GeminiComposerJs and
+        // MuseComposerJs (QC tahap 2: one shared finder per site
+        // for ready/read/send/click/diagnostics, exact ID+EN
+        // labels first, button must sit beside the composer).
 
         private val GEMINI_LAST_REPLY_JS = """
             (function(){
-              if(location.hostname!=='gemini.google.com') return '';
+              if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com')) return '';
               var nodes=document.querySelectorAll('model-response');
               if(!nodes.length) nodes=document.querySelectorAll('message-content');
               if(!nodes.length) nodes=document.querySelectorAll('.model-response-text');
@@ -1104,22 +1077,15 @@ class MuseWebViewManager {
             })()
         """.trimIndent()
 
-        private val MUSE_IS_GENERATING_JS =
-            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i], [data-testid=\"hatch-composer-stop-button\"]');})()"
 
-        // UNVERIFIED-LIVE: same composer selectors as the send JS.
-        private val MUSE_COMPOSER_READY_JS =
-            "(function(){var r=document.querySelector('[data-hatch-composer-root]');if(r&&r.querySelector('textarea'))return true;return !!document.querySelector('textarea[aria-label=\"Message\"], [data-lexical-editor=\"true\"], textarea');})()"
 
-        private val GEMINI_COMPOSER_READY_JS =
-            "(function(){if(location.hostname!=='gemini.google.com')return false;return !!document.querySelector('[aria-label=\"Enter a prompt for Gemini\"], [contenteditable=\"true\"][role=\"textbox\"], div.ql-editor[contenteditable=\"true\"], div.ql-editor');})()"
 
         // UNVERIFIED-LIVE: Gemini stop-button aria-label not confirmed
         // from a live page; the courier also requires the reply text to
         // be stable across two polls, so a missed stop button alone
         // cannot mark a half-written reply as finished.
         private val GEMINI_IS_GENERATING_JS =
-            "(function(){if(location.hostname!=='gemini.google.com')return false;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
+            "(function(){if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com'))return false;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
 
         /**
          * Tahap 1 — Gemini reply observer. Mirrors the Muse extended
@@ -1141,7 +1107,7 @@ class MuseWebViewManager {
          */
         private val GEMINI_OBSERVER_JS = """
             (function() {
-              if (!location.hostname || location.hostname.indexOf('gemini.google.com') === -1) return;
+              if (!(location.hostname === 'gemini.google.com' || location.hostname.slice(-18) === '.gemini.google.com')) return;
               if (window.__geminiBossObserverInstalled) return;
               window.__geminiBossObserverInstalled = true;
               window.__geminiBossLastKey = '';

@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.museai.container.BossCourier
+import com.museai.container.TestReport
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -93,6 +94,7 @@ fun AccountSwitcherScreen(
     onViewCourierProfile: () -> Unit = {},
     onBossBusyAction: () -> Unit = {},
     onOpenResultUrl: (String, String?) -> Unit = { _, _ -> },
+    onCopyTestReport: () -> Unit = {},
     templateTheme: String = "",
     templateDuration: Int = 15,
     templateCta: String = "Cek keranjang kuning",
@@ -146,6 +148,7 @@ fun AccountSwitcherScreen(
                         onViewCourierProfile = onViewCourierProfile,
                         onBossBusyAction = onBossBusyAction,
                         onOpenResultUrl = onOpenResultUrl,
+                        onCopyTestReport = onCopyTestReport,
                         templateTheme = templateTheme,
                         templateDuration = templateDuration,
                         templateCta = templateCta,
@@ -314,6 +317,7 @@ private fun AccountsPage(
     onViewCourierProfile: () -> Unit = {},
     onBossBusyAction: () -> Unit = {},
     onOpenResultUrl: (String, String?) -> Unit = { _, _ -> },
+    onCopyTestReport: () -> Unit = {},
     templateTheme: String = "",
     templateDuration: Int = 15,
     templateCta: String = "Cek keranjang kuning",
@@ -420,20 +424,34 @@ private fun AccountsPage(
                             onViewProfile = onViewCourierProfile,
                             onCancel = onCancelCourier,
                             onDismiss = onDismissCourierPanel,
-                            onOpenResultUrl = onOpenResultUrl
+                            onOpenResultUrl = onOpenResultUrl,
+                            onCopyTestReport = onCopyTestReport
                         )
                     }
                     Surface(
                         onClick = {
-                            if (!courierRunning &&
+                            // Minor 11 (QC tahap 3): run is locked
+                            // while a Boss prompt is in flight too,
+                            // same as the workspace nav lock — not
+                            // only while the courier runs.
+                            if (!courierRunning && !bossPromptInFlight &&
                                 (bossPendingTaskCount > 0 ||
                                     bossStashedSummaryCount > 0)
                             ) {
                                 onRunBossCourier()
                             }
                         },
+                        // QC3 minor 2: real disabled state for
+                        // accessibility (TalkBack), not only a
+                        // no-op click guard — while a Boss prompt
+                        // or the courier runs, and when there is
+                        // nothing to run.
+                        enabled = !courierRunning &&
+                            !bossPromptInFlight &&
+                            (bossPendingTaskCount > 0 ||
+                                bossStashedSummaryCount > 0),
                         shape = RoundedCornerShape(16.dp),
-                        color = if ((bossPendingTaskCount > 0 || bossStashedSummaryCount > 0) && !courierRunning) MuseColors.Yellow else MuseColors.SurfaceWhite,
+                        color = if ((bossPendingTaskCount > 0 || bossStashedSummaryCount > 0) && !courierRunning && !bossPromptInFlight) MuseColors.Yellow else MuseColors.SurfaceWhite,
                         border = BorderStroke(1.dp, MuseColors.BorderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -447,6 +465,7 @@ private fun AccountsPage(
                             Text(
                                 text = when {
                                     courierRunning -> "Kurir Bos sedang berjalan…"
+                                    bossPromptInFlight -> "Pengiriman ke Gemini sedang berjalan…"
                                     bossPendingTaskCount > 0 ->
                                         "▶ Jalankan tugas Bos ($bossPendingTaskCount)"
                                     bossStashedSummaryCount > 0 ->
@@ -516,7 +535,11 @@ private fun AccountsPage(
                         }
                         if (bossCompletedTaskCount > 0) {
                             Surface(
-                                onClick = { if (!courierRunning) onRunBossCourierRerun() },
+                                onClick = {
+                                    if (!courierRunning && !bossPromptInFlight) {
+                                        onRunBossCourierRerun()
+                                    }
+                                },
                                 shape = RoundedCornerShape(16.dp),
                                 color = MuseColors.SurfaceWhite,
                                 border = BorderStroke(1.dp, MuseColors.BorderSubtle),
@@ -559,6 +582,24 @@ private fun AccountsPage(
                         style = MaterialTheme.typography.bodySmall,
                         color = MuseColors.TextSecondary
                     )
+                    // 1.3.5-bos: always findable on home, not only
+                    // inside the panel, so Ambri can copy a safe
+                    // report instead of sending screenshots.
+                    Surface(
+                        onClick = onCopyTestReport,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Salin Laporan Tes",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                            color = MuseColors.Ink,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        )
+                    }
                     if (showMotionTemplateDialog) {
                         MotionGraphicTemplateDialog(
                             initialTheme = templateTheme,
@@ -1840,7 +1881,8 @@ private fun CourierMonitorPanel(
     onViewProfile: () -> Unit,
     onCancel: () -> Unit,
     onDismiss: () -> Unit,
-    onOpenResultUrl: (String, String?) -> Unit = { _, _ -> }
+    onOpenResultUrl: (String, String?) -> Unit = { _, _ -> },
+    onCopyTestReport: () -> Unit = {}
 ) {
     var showCancelDialog by remember { mutableStateOf(false) }
     var nowElapsedMs by remember(state.startedAtElapsedMs) {
@@ -1958,10 +2000,12 @@ private fun CourierMonitorPanel(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
+                        // Minor 7 (QC tahap 3): display the same
+                        // sanitised host+path as Salin Laporan
+                        // Tes — never a raw token-bearing URL.
+                        // The click still opens the real link.
                         text = "⬇ Buka/Unduh hasil — " +
-                            url.substringAfter("://")
-                                .substringBefore("?")
-                                .take(48),
+                            TestReport.sanitizeUrl(url).take(48),
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontWeight = FontWeight.ExtraBold
                         ),
@@ -1973,6 +2017,25 @@ private fun CourierMonitorPanel(
                         )
                     )
                 }
+            }
+            Surface(
+                onClick = onCopyTestReport,
+                shape = RoundedCornerShape(12.dp),
+                color = MuseColors.SurfaceWhite,
+                border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Salin Laporan Tes",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.Ink,
+                    maxLines = 1,
+                    modifier = Modifier.padding(
+                        horizontal = 12.dp, vertical = 10.dp
+                    )
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),

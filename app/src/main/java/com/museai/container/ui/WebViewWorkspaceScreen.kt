@@ -106,6 +106,12 @@ fun WebViewWorkspaceScreen(
     }
 
     var loadProgress by remember(activeAccount.id) { mutableIntStateOf(0) }
+    // 1.3.5-bos: parent this AndroidView adopted the WebView
+    // into, so onRelease never removes a WebView the driven
+    // home host already re-adopted (Back to monitor panel).
+    val hostParent = remember(activeAccount.id) {
+        arrayOfNulls<ViewGroup>(1)
+    }
     var currentWebView by remember(activeAccount.id) { mutableStateOf<WebView?>(null) }
     var quickBarExpanded by remember(activeAccount.id) { mutableStateOf(false) }
     var switcherMenuExpanded by remember(activeAccount.id) { mutableStateOf(false) }
@@ -158,12 +164,35 @@ fun WebViewWorkspaceScreen(
                 },
                 update = { webView ->
                     currentWebView = webView
+                    hostParent[0] = webView.parent as? ViewGroup
+                    // A WebView coming from the driven home host
+                    // must be visible/touchable here.
+                    webView.alpha = 1f
+                    webView.isClickable = true
+                    webView.isFocusable = true
+                    webView.isFocusableInTouchMode = true
+                    // M2: remove the driven-host touch blocker
+                    // and accessibility hiding on adoption.
+                    webView.setOnTouchListener(null)
+                    webView.importantForAccessibility =
+                        android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                     webView.resumeTimers()
                     webView.onResume()
                 },
                 onRelease = { webView ->
                     if (!keepWebViewAwake) webView.onPause()
-                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    val parent = webView.parent as? ViewGroup
+                    // Minor 9: hostParent null = released before
+                    // the first update; the driven host cannot
+                    // have adopted it yet, so clean up as ours.
+                    if (parent == null || hostParent[0] == null ||
+                        parent === hostParent[0]
+                    ) {
+                        parent?.removeView(webView)
+                    }
+                    // else: driven home host already adopted it;
+                    // removing here would detach the monitored
+                    // WebView back to zero size.
                 }
             )
         }

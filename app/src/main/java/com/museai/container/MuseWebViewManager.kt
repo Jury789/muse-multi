@@ -35,6 +35,72 @@ class MuseWebViewManager {
     @Volatile
     var appForeground: Boolean = true
 
+    /**
+     * 1.3.4-bos — profiles the courier / Boss-prompt send is
+     * actively driving. They must stay awake while Ambri watches
+     * from the home panel: pauseOtherWebViews, the detach
+     * listener and the workspace onRelease all skip these ids.
+     * Backgrounding the app still pauses everything
+     * (pauseAllWebViews ignores this set) and MainActivity
+     * cancels the run there.
+     */
+    @Volatile
+    var keepAwakeAccountIds: Set<String> = emptySet()
+
+    /**
+     * Profiles that must not be evicted from the warm cache
+     * during a courier run (Boss + allowed workers). Wider than
+     * keepAwake: protected profiles may still be paused when
+     * another stage is active, they just stay warm.
+     */
+    @Volatile
+    var evictProtectedAccountIds: Set<String> = emptySet()
+
+    fun pauseWebView(accountId: String) {
+        cachedWebViews[accountId]?.let { webView ->
+            runCatching { webView.onPause() }
+        }
+    }
+
+    fun isKeepAwake(accountId: String): Boolean = accountId in keepAwakeAccountIds
+
+    /** Cookie header for [url] from any warm isolated profile. */
+    fun cookieHeaderForUrl(url: String, accountId: String? = null): String? {
+        if (!isMultiProfileSupported) {
+            return runCatching {
+                android.webkit.CookieManager.getInstance().getCookie(url)
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        val store = ProfileStore.getInstance()
+        val candidates = if (accountId != null) {
+            listOf(accountId)
+        } else {
+            cachedWebViews.keys.toList()
+        }
+        for (candidateId in candidates) {
+            val cookie = runCatching {
+                store.getProfile(candidateId)?.cookieManager?.getCookie(url)
+            }.getOrNull()
+            if (!cookie.isNullOrBlank()) return cookie
+        }
+        return null
+    }
+
+    fun warmUserAgent(): String? =
+        cachedWebViews.values.firstOrNull()?.settings?.userAgentString
+
+    fun loadUrlInProfile(accountId: String, url: String) {
+        val webView = cachedWebViews[accountId] ?: return
+        ensureWebViewAwake(webView)
+        webView.post { webView.loadUrl(url) }
+    }
+
+    /** Resume a warm WebView the courier drives off-screen. */
+    fun resumeCourierWebView(accountId: String) {
+        val webView = cachedWebViews[accountId] ?: return
+        ensureWebViewAwake(webView)
+    }
+
     private val cachedWebViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
     private val progressCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val usageCallbacks = mutableMapOf<String, (MuseUsageQuota, Boolean) -> Unit>()
@@ -359,14 +425,17 @@ class MuseWebViewManager {
         cachedWebViews[account.id]?.let { existing ->
             (existing.parent as? ViewGroup)?.removeView(existing)
             existing.post {
-                if (appForeground) existing.resumeTimers()
+                if (!appForeground) return@post
+                existing.resumeTimers()
                 existing.onResume()
                 existing.requestLayout()
                 existing.invalidate()
                 if (existing.url.isNullOrBlank() || existing.url == "about:blank") {
                     existing.loadUrl(account.targetUrl)
                 } else {
-                    existing.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(false)", null)
+                    if (account.id !in keepAwakeAccountIds) {
+                        existing.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(false)", null)
+                    }
                 }
             }
             return existing
@@ -398,7 +467,11 @@ class MuseWebViewManager {
                 }
 
                 override fun onViewDetachedFromWindow(v: View) {
-                    (v as? WebView)?.onPause()
+                    // Courier-driven profile stays awake off-screen
+                    // so Ambri can monitor from the home panel.
+                    if (account.id !in keepAwakeAccountIds) {
+                        (v as? WebView)?.onPause()
+                    }
                 }
             })
 
@@ -559,14 +632,21 @@ class MuseWebViewManager {
 
     fun pauseOtherWebViews(exceptId: String? = null) {
         cachedWebViews.forEach { (id, webView) ->
-            if (id != exceptId) {
+            // Never pause a profile the courier is driving, even
+            // when Ambri opens the monitored profile manually.
+            if (id != exceptId && id !in keepAwakeAccountIds) {
                 runCatching { webView.onPause() }
             }
         }
     }
 
     fun pauseAllWebViews() {
-        pauseOtherWebViews(exceptId = null)
+        // Force-pause everything, including courier keep-awake
+        // profiles: this runs at home (no courier) and on app
+        // background (courier cancelled by MainActivity).
+        cachedWebViews.values.forEach { webView ->
+            runCatching { webView.onPause() }
+        }
         // Heat fix (1.3.2-bos): also pause JS timers so the three
         // warm pages (Gemini + 2 Muse) truly rest at home / in the
         // background instead of running their observers and page
@@ -605,7 +685,10 @@ class MuseWebViewManager {
 
     private fun evictOldestWarmIfNeeded(exceptId: String) {
         while (cachedWebViews.size >= MAX_WARM_WEBVIEWS) {
-            val victim = cachedWebViews.keys.firstOrNull { it != exceptId } ?: break
+            val victim = cachedWebViews.keys.firstOrNull {
+                it != exceptId && it !in keepAwakeAccountIds &&
+                    it !in evictProtectedAccountIds
+            } ?: break
             destroyWebView(victim, clearCache = false)
         }
     }
@@ -867,6 +950,7 @@ class MuseWebViewManager {
 
         private val GEMINI_SEND_JS = """
             (function(){
+              if(location.hostname!=='gemini.google.com') return 'NO_INPUT';
               var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
                 ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
                 ||document.querySelector('[contenteditable="true"][role="textbox"]')
@@ -930,6 +1014,7 @@ class MuseWebViewManager {
 
         private val GEMINI_COMPOSER_TEXT_JS = """
             (function(){
+              if(location.hostname!=='gemini.google.com') return null;
               var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
                 ||document.querySelector('[aria-label*="prompt" i][contenteditable="true"]')
                 ||document.querySelector('[contenteditable="true"][role="textbox"]')
@@ -970,6 +1055,7 @@ class MuseWebViewManager {
 
         private val GEMINI_CLICK_SEND_JS = """
             (function(){
+              if(location.hostname!=='gemini.google.com') return 'NO_BUTTON';
               var ed=document.querySelector('[aria-label="Enter a prompt for Gemini"]')
                 ||document.querySelector('[contenteditable="true"][role="textbox"]')
                 ||document.querySelector('div.ql-editor');
@@ -1008,6 +1094,7 @@ class MuseWebViewManager {
 
         private val GEMINI_LAST_REPLY_JS = """
             (function(){
+              if(location.hostname!=='gemini.google.com') return '';
               var nodes=document.querySelectorAll('model-response');
               if(!nodes.length) nodes=document.querySelectorAll('message-content');
               if(!nodes.length) nodes=document.querySelectorAll('.model-response-text');
@@ -1025,14 +1112,14 @@ class MuseWebViewManager {
             "(function(){var r=document.querySelector('[data-hatch-composer-root]');if(r&&r.querySelector('textarea'))return true;return !!document.querySelector('textarea[aria-label=\"Message\"], [data-lexical-editor=\"true\"], textarea');})()"
 
         private val GEMINI_COMPOSER_READY_JS =
-            "(function(){return !!document.querySelector('[aria-label=\"Enter a prompt for Gemini\"], [contenteditable=\"true\"][role=\"textbox\"], div.ql-editor[contenteditable=\"true\"], div.ql-editor');})()"
+            "(function(){if(location.hostname!=='gemini.google.com')return false;return !!document.querySelector('[aria-label=\"Enter a prompt for Gemini\"], [contenteditable=\"true\"][role=\"textbox\"], div.ql-editor[contenteditable=\"true\"], div.ql-editor');})()"
 
         // UNVERIFIED-LIVE: Gemini stop-button aria-label not confirmed
         // from a live page; the courier also requires the reply text to
         // be stable across two polls, so a missed stop button alone
         // cannot mark a half-written reply as finished.
         private val GEMINI_IS_GENERATING_JS =
-            "(function(){return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
+            "(function(){if(location.hostname!=='gemini.google.com')return false;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
 
         /**
          * Tahap 1 — Gemini reply observer. Mirrors the Muse extended

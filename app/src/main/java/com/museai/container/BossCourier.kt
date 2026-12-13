@@ -38,7 +38,9 @@ data class CourierResult(
     /** Full reply text from the worker, or an error note. */
     val resultText: String,
     /** False when the target worker did not exist or the send failed. */
-    val delivered: Boolean
+    val delivered: Boolean,
+    /** True when retrying can never help (unknown worker): clear pending. */
+    val deterministicFailure: Boolean = false
 )
 
 object BossCourier {
@@ -294,11 +296,85 @@ object BossCourier {
                 val reply = truncateForSummary(result.resultText)
                 if (result.delivered) {
                     appendLine("— ${result.task.targetLabel}: $reply")
+                    // Never let truncation eat the result link:
+                    // Gemini QC/LOLOS needs the exact MP4 URL.
+                    extractResultUrls(result.resultText).forEach { url ->
+                        if (!reply.contains(url)) {
+                            appendLine("Link hasil: $url")
+                        }
+                    }
                 } else {
                     appendLine("— ${result.task.targetLabel}: GAGAL — $reply")
                 }
             }
         }.trim()
+    }
+
+    private val RESULT_URL_REGEX = Regex(
+        """https?://[^\s<>"'\])}]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Extract result URLs (MP4/WebM/download first) from a worker
+     * reply for the home monitor panel button. Only http/https,
+     * de-duplicated, capped, and internal/login URLs filtered
+     * out so Ambri is never sent to a sign-in page by mistake.
+     */
+    fun extractResultUrls(text: String, maxUrls: Int = 3): List<String> {
+        if (text.isBlank() || maxUrls <= 0) return emptyList()
+        val urls = RESULT_URL_REGEX.findAll(text)
+            .map {
+                it.value.trimEnd('.', ',', ';', ':', '!', '?', '*', '`')
+            }
+            .filter { url ->
+                val lower = url.lowercase()
+                val host = lower
+                    .substringAfter("://")
+                    .substringBefore("/")
+                    .substringBefore("?")
+                host.isNotBlank() && host.contains(".") &&
+                    !host.contains("@") &&
+                    host != "localhost" &&
+                    !host.startsWith("127.") &&
+                    !host.startsWith("192.168.") &&
+                    !host.startsWith("10.") &&
+                    !Regex("^172\\.(1[6-9]|2\\d|3[01])\\.")
+                        .containsMatchIn(host) &&
+                    host != "accounts.google.com" &&
+                    host != "gemini.google.com" &&
+                    !lower.contains("/login") &&
+                    !lower.contains("/signin") &&
+                    !lower.contains("/auth/") &&
+                    !lower.contains("/auth?") &&
+                    !lower.endsWith("/auth") &&
+                    lower != "https://muse.ai" &&
+                    lower != "https://muse.ai/" &&
+                    lower != "http://muse.ai" &&
+                    lower != "http://muse.ai/"
+            }
+            .distinct()
+            .toList()
+        val priority = urls.sortedByDescending { url ->
+            val lower = url.lowercase()
+            when {
+                lower.contains(".mp4") -> 3
+                lower.contains(".webm") -> 2
+                lower.contains("download") || lower.contains("unduh") -> 1
+                else -> 0
+            }
+        }
+        return priority.take(maxUrls)
+    }
+
+    /** Human duration for the courier monitor panel: "45 dtk", "3 mnt 05 dtk". */
+    fun formatDuration(totalSeconds: Long): String {
+        val seconds = totalSeconds.coerceAtLeast(0L)
+        return when {
+            seconds < 60L -> "$seconds dtk"
+            seconds < 3600L -> "${seconds / 60} mnt ${"%02d".format(seconds % 60)} dtk"
+            else -> "${seconds / 3600} jam ${"%02d".format((seconds % 3600) / 60)} mnt"
+        }
     }
 
     /** Cap a worker reply inside the summary so one long reply cannot flood Gemini. */

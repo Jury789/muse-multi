@@ -112,6 +112,56 @@ data class MuseAccount(
     }
 }
 
+/** 1.3.4-bos — courier monitor panel state (home screen). */
+enum class CourierStage(val label: String) {
+    PREPARING("Menyiapkan kurir"),
+    SENDING_TO_WORKER("Mengirim tugas"),
+    WAITING_WORKER("Menunggu balasan pekerja"),
+    SENDING_SUMMARY("Mengirim ringkasan ke Gemini"),
+    SENDING_BOSS_PROMPT("Mengirim perintah ke Gemini"),
+    CANCELLING("Membatalkan kurir"),
+    COMPLETED("Kurir selesai"),
+    FAILED("Kurir gagal"),
+    CANCELLED("Kurir dibatalkan")
+}
+
+enum class CourierTaskStatus(val label: String) {
+    QUEUED("Antre"),
+    RUNNING("Berjalan"),
+    DONE("Selesai"),
+    FAILED("Gagal"),
+    CANCELLED("Dibatalkan")
+}
+
+@Immutable
+data class CourierTaskUiState(
+    val workerLabel: String,
+    val status: CourierTaskStatus = CourierTaskStatus.QUEUED,
+    val detail: String = ""
+)
+
+@Immutable
+data class CourierResultLink(
+    val url: String,
+    /** Worker profile the link came from, for session cookies. */
+    val accountId: String? = null
+)
+
+@Immutable
+data class CourierUiState(
+    val stage: CourierStage,
+    val message: String,
+    val tasks: List<CourierTaskUiState> = emptyList(),
+    val startedAtElapsedMs: Long,
+    val finishedAtElapsedMs: Long? = null,
+    val activeAccountId: String? = null,
+    val activeAccountLabel: String? = null,
+    val running: Boolean = true,
+    val canCancel: Boolean = true,
+    /** Result links extracted from worker replies (MP4 first). */
+    val resultLinks: List<CourierResultLink> = emptyList()
+)
+
 @Immutable
 data class DailyActivityPoint(
     val dayLabel: String,

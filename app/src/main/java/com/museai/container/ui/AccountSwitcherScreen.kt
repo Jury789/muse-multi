@@ -53,8 +53,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,7 +73,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.museai.container.BossCourier
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun AccountSwitcherScreen(
@@ -79,8 +84,15 @@ fun AccountSwitcherScreen(
     bossAccount: MuseAccount? = null,
     bossPendingTaskCount: Int = 0,
     bossCompletedTaskCount: Int = 0,
+    bossStashedSummaryCount: Int = 0,
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
+    courierUiState: CourierUiState? = null,
+    onCancelCourier: () -> Unit = {},
+    onDismissCourierPanel: () -> Unit = {},
+    onViewCourierProfile: () -> Unit = {},
+    onBossBusyAction: () -> Unit = {},
+    onOpenResultUrl: (String, String?) -> Unit = { _, _ -> },
     templateTheme: String = "",
     templateDuration: Int = 15,
     templateCta: String = "Cek keranjang kuning",
@@ -125,8 +137,15 @@ fun AccountSwitcherScreen(
                         bossAccount = bossAccount,
                         bossPendingTaskCount = bossPendingTaskCount,
                         bossCompletedTaskCount = bossCompletedTaskCount,
+                        bossStashedSummaryCount = bossStashedSummaryCount,
                         courierRunning = courierRunning,
                         bossPromptInFlight = bossPromptInFlight,
+                        courierUiState = courierUiState,
+                        onCancelCourier = onCancelCourier,
+                        onDismissCourierPanel = onDismissCourierPanel,
+                        onViewCourierProfile = onViewCourierProfile,
+                        onBossBusyAction = onBossBusyAction,
+                        onOpenResultUrl = onOpenResultUrl,
                         templateTheme = templateTheme,
                         templateDuration = templateDuration,
                         templateCta = templateCta,
@@ -286,8 +305,15 @@ private fun AccountsPage(
     bossAccount: MuseAccount? = null,
     bossPendingTaskCount: Int = 0,
     bossCompletedTaskCount: Int = 0,
+    bossStashedSummaryCount: Int = 0,
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
+    courierUiState: CourierUiState? = null,
+    onCancelCourier: () -> Unit = {},
+    onDismissCourierPanel: () -> Unit = {},
+    onViewCourierProfile: () -> Unit = {},
+    onBossBusyAction: () -> Unit = {},
+    onOpenResultUrl: (String, String?) -> Unit = { _, _ -> },
     templateTheme: String = "",
     templateDuration: Int = 15,
     templateCta: String = "Cek keranjang kuning",
@@ -388,10 +414,26 @@ private fun AccountsPage(
                         onReset = { onReset(boss) },
                         onDelete = { onDelete(boss) }
                     )
+                    courierUiState?.let { courierState ->
+                        CourierMonitorPanel(
+                            state = courierState,
+                            onViewProfile = onViewCourierProfile,
+                            onCancel = onCancelCourier,
+                            onDismiss = onDismissCourierPanel,
+                            onOpenResultUrl = onOpenResultUrl
+                        )
+                    }
                     Surface(
-                        onClick = { if (!courierRunning && bossPendingTaskCount > 0) onRunBossCourier() },
+                        onClick = {
+                            if (!courierRunning &&
+                                (bossPendingTaskCount > 0 ||
+                                    bossStashedSummaryCount > 0)
+                            ) {
+                                onRunBossCourier()
+                            }
+                        },
                         shape = RoundedCornerShape(16.dp),
-                        color = if (bossPendingTaskCount > 0 && !courierRunning) MuseColors.Yellow else MuseColors.SurfaceWhite,
+                        color = if ((bossPendingTaskCount > 0 || bossStashedSummaryCount > 0) && !courierRunning) MuseColors.Yellow else MuseColors.SurfaceWhite,
                         border = BorderStroke(1.dp, MuseColors.BorderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -405,7 +447,10 @@ private fun AccountsPage(
                             Text(
                                 text = when {
                                     courierRunning -> "Kurir Bos sedang berjalan…"
-                                    bossPendingTaskCount > 0 -> "▶ Jalankan tugas Bos ($bossPendingTaskCount)"
+                                    bossPendingTaskCount > 0 ->
+                                        "▶ Jalankan tugas Bos ($bossPendingTaskCount)"
+                                    bossStashedSummaryCount > 0 ->
+                                        "▶ Kirim ringkasan tersimpan ($bossStashedSummaryCount)"
                                     else -> "Belum ada TUGAS dari Bos"
                                 },
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
@@ -449,7 +494,13 @@ private fun AccountsPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
-                            onClick = { if (!courierRunning && !bossPromptInFlight) onSendBossInstruction() },
+                            onClick = {
+                                if (!courierRunning && !bossPromptInFlight) {
+                                    onSendBossInstruction()
+                                } else {
+                                    onBossBusyAction()
+                                }
+                            },
                             shape = RoundedCornerShape(16.dp),
                             color = MuseColors.SurfaceWhite,
                             border = BorderStroke(1.dp, MuseColors.BorderSubtle),
@@ -485,6 +536,8 @@ private fun AccountsPage(
                         onClick = {
                             if (!courierRunning && !bossPromptInFlight) {
                                 showMotionTemplateDialog = true
+                            } else {
+                                onBossBusyAction()
                             }
                         },
                         shape = RoundedCornerShape(16.dp),
@@ -1773,6 +1826,259 @@ private fun MotionGraphicTemplateDialog(
             }
         }
     )
+}
+
+/**
+ * 1.3.4-bos — courier monitor panel on the home screen. Ambri
+ * can leave the driven profile, watch the stage per task here,
+ * jump back in with "Lihat profil", or cancel safely. A finished
+ * / failed / cancelled run stays visible until dismissed.
+ */
+@Composable
+private fun CourierMonitorPanel(
+    state: CourierUiState,
+    onViewProfile: () -> Unit,
+    onCancel: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenResultUrl: (String, String?) -> Unit = { _, _ -> }
+) {
+    var showCancelDialog by remember { mutableStateOf(false) }
+    var nowElapsedMs by remember(state.startedAtElapsedMs) {
+        mutableLongStateOf(SystemClock.elapsedRealtime())
+    }
+    LaunchedEffect(state.running, state.startedAtElapsedMs) {
+        while (state.running) {
+            nowElapsedMs = SystemClock.elapsedRealtime()
+            delay(1000L)
+        }
+    }
+    val endElapsedMs = state.finishedAtElapsedMs ?: nowElapsedMs
+    val durationText = BossCourier.formatDuration(
+        (endElapsedMs - state.startedAtElapsedMs) / 1000L
+    )
+    val panelColor = when (state.stage) {
+        CourierStage.COMPLETED -> MuseColors.TealBg
+        CourierStage.FAILED, CourierStage.CANCELLED -> MuseColors.PinkBg
+        else -> MuseColors.YellowBg
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = panelColor,
+        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Kurir Bos",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.Ink,
+                    maxLines = 1
+                )
+                Text(
+                    text = durationText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MuseColors.TextSecondary,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = state.stage.label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.ExtraBold
+                ),
+                color = MuseColors.Ink
+            )
+            if (state.message.isNotBlank()) {
+                Text(
+                    text = state.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.TextSecondary
+                )
+            }
+            state.tasks.forEach { task ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when (task.status) {
+                            CourierTaskStatus.QUEUED -> "○"
+                            CourierTaskStatus.RUNNING -> "◐"
+                            CourierTaskStatus.DONE -> "✓"
+                            CourierTaskStatus.FAILED -> "✕"
+                            CourierTaskStatus.CANCELLED -> "–"
+                        },
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.ExtraBold
+                        ),
+                        color = when (task.status) {
+                            CourierTaskStatus.DONE -> MuseColors.TealInk
+                            CourierTaskStatus.FAILED,
+                            CourierTaskStatus.CANCELLED -> MuseColors.DangerRed
+                            else -> MuseColors.Ink
+                        }
+                    )
+                    Text(
+                        text = buildString {
+                            append(task.workerLabel)
+                            append(" — ")
+                            append(task.status.label)
+                            if (task.detail.isNotBlank()) {
+                                append(" • ")
+                                append(task.detail)
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MuseColors.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            state.resultLinks.forEach { link ->
+                val url = link.url
+                Surface(
+                    onClick = { onOpenResultUrl(url, link.accountId) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = MuseColors.Yellow,
+                    border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "⬇ Buka/Unduh hasil — " +
+                            url.substringAfter("://")
+                                .substringBefore("?")
+                                .take(48),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.ExtraBold
+                        ),
+                        color = MuseColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp, vertical = 10.dp
+                        )
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (state.activeAccountId != null) {
+                    Surface(
+                        onClick = onViewProfile,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "Lihat profil" +
+                                (state.activeAccountLabel?.let { " ($it)" } ?: ""),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.ExtraBold
+                            ),
+                            color = MuseColors.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp, vertical = 10.dp
+                            )
+                        )
+                    }
+                }
+                if (state.running && state.canCancel) {
+                    Surface(
+                        onClick = { showCancelDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (state.tasks.isEmpty()) {
+                                "Batalkan pengiriman"
+                            } else {
+                                "Batalkan kurir"
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.ExtraBold
+                            ),
+                            color = MuseColors.DangerRed,
+                            maxLines = 1,
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp, vertical = 10.dp
+                            )
+                        )
+                    }
+                }
+                if (!state.running) {
+                    Surface(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MuseColors.SurfaceWhite,
+                        border = BorderStroke(1.dp, MuseColors.BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "Tutup panel",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.ExtraBold
+                            ),
+                            color = MuseColors.Ink,
+                            maxLines = 1,
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp, vertical = 10.dp
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCancelDialog) {
+        ConfirmActionDialog(
+            title = if (state.tasks.isEmpty()) {
+                "Batalkan pengiriman?"
+            } else {
+                "Batalkan kurir?"
+            },
+            message = if (state.tasks.isEmpty()) {
+                "Perintah ke Gemini dibatalkan di titik aman berikutnya. " +
+                    "Bila sudah terkirim, panel akan menyatakannya."
+            } else {
+                "Tugas yang belum selesai tetap tersimpan di antrean. " +
+                    "Hasil yang sudah selesai akan dikirim ke Gemini dulu " +
+                    "supaya tidak diulang."
+            },
+            confirmLabel = if (state.tasks.isEmpty()) {
+                "Batalkan pengiriman"
+            } else {
+                "Batalkan kurir"
+            },
+            isDestructive = true,
+            onDismiss = { showCancelDialog = false },
+            onConfirm = {
+                showCancelDialog = false
+                onCancel()
+            }
+        )
+    }
 }
 
 @Composable

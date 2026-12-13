@@ -352,6 +352,95 @@ class BossCourierTest {
     }
 
     @Test
+    fun `motion graphic template requires rendered MP4 download`() {
+        val prompt = BossTemplates.motionGraphicPrompt(
+            "botol minum 1 liter", 15, "Cek keranjang kuning"
+        )
+        assertTrue(prompt.contains("WAJIB RENDER VIDEO"))
+        assertTrue(prompt.contains("file video MP4 rasio 9:16 berdurasi 15 detik"))
+        assertTrue(prompt.contains("link/file unduhan video MP4"))
+        assertTrue(prompt.contains("Link space, link kode, atau animasi interaktif saja TIDAK cukup"))
+        assertTrue(prompt.contains("file WebM 9:16 berdurasi 15 detik"))
+        assertTrue(prompt.contains("menjelaskan alasannya dengan jujur"))
+        assertTrue(prompt.contains("tombol \"Unduh Video\""))
+        assertTrue(prompt.contains("link unduhan video sebagai hasil utama"))
+    }
+
+    @Test
+    fun `motion graphic template has Gemini QC LOLOS REVISI loop`() {
+        val prompt = BossTemplates.motionGraphicPrompt(
+            "botol minum 1 liter", 15, "Cek keranjang kuning"
+        )
+        assertTrue(prompt.contains("PAKET QC"))
+        assertTrue(prompt.contains("durasi video, resolusi, ukuran file"))
+        assertTrue(prompt.contains("daftar adegan per detik"))
+        assertTrue(prompt.contains("frame kunci yang sudah dia periksa sendiri"))
+        assertTrue(prompt.contains("cek sinkronnya dengan storyboard Muse 1"))
+        assertTrue(prompt.contains("jawab REVISI lalu keluarkan tepat 1 tugas revisi spesifik"))
+        assertTrue(prompt.contains("| UNTUK: Muse 2"))
+        assertTrue(prompt.contains("wajib tulis kata LOLOS"))
+        assertTrue(prompt.contains("salin link unduhan MP4 dari Muse 2 persis"))
+        assertTrue(prompt.contains("Jangan mengubah link itu dan jangan mengarang link baru"))
+    }
+
+    @Test
+    fun `extract result urls prioritises mp4 and filters login`() {
+        val reply = "Space: https://muse.ai/s/animasi-abc. " +
+            "Video: https://files.example.com/hasil.mp4?token=xyz, " +
+            "ulang https://files.example.com/hasil.mp4?token=xyz " +
+            "login https://accounts.google.com/signin " +
+            "auth https://muse.ai/login " +
+            "webm https://files.example.com/hasil.webm " +
+            "lain https://example.com/lainnya"
+        val urls = BossCourier.extractResultUrls(reply)
+        assertEquals(3, urls.size)
+        assertEquals("https://files.example.com/hasil.mp4?token=xyz", urls[0])
+        assertEquals("https://files.example.com/hasil.webm", urls[1])
+        assertFalse(urls.any { it.contains("accounts.google.com") })
+        assertFalse(urls.any { it.contains("/login") })
+        assertTrue(BossCourier.extractResultUrls("tidak ada link").isEmpty())
+        assertTrue(
+            BossCourier.extractResultUrls("ftp://example.com/file.mp4").isEmpty()
+        )
+    }
+
+    @Test
+    fun `extract result urls strips markdown and filters internal`() {
+        val reply = "Video **https://files.example.com/hasil.mp4** " +
+            "lokal https://192.168.1.5/hasil.mp4 " +
+            "loop https://127.0.0.1/hasil.mp4 " +
+            "userinfo https://example.com@evil.example.net/hasil.mp4 " +
+            "penulis https://example.com/author/video.mp4"
+        val urls = BossCourier.extractResultUrls(reply)
+        assertTrue(urls.contains("https://files.example.com/hasil.mp4"))
+        assertTrue(urls.contains("https://example.com/author/video.mp4"))
+        assertFalse(urls.any { it.contains("192.168") })
+        assertFalse(urls.any { it.contains("127.0.0.1") })
+        assertFalse(urls.any { it.contains("@") })
+        assertFalse(urls.any { it.endsWith("**") })
+    }
+
+    @Test
+    fun `summary preserves result link beyond truncation`() {
+        val longReply = "x".repeat(5000) +
+            " https://files.example.com/hasil.mp4"
+        val summary = BossCourier.buildSummary(
+            listOf(CourierResult(CourierTask("t", "Muse 2"), longReply, true))
+        )
+        assertTrue(
+            summary.contains("Link hasil: https://files.example.com/hasil.mp4")
+        )
+    }
+
+    @Test
+    fun `courier duration formats for monitor panel`() {
+        assertEquals("0 dtk", BossCourier.formatDuration(-5))
+        assertEquals("45 dtk", BossCourier.formatDuration(45))
+        assertEquals("3 mnt 05 dtk", BossCourier.formatDuration(185))
+        assertEquals("1 jam 02 mnt", BossCourier.formatDuration(3720))
+    }
+
+    @Test
     fun `buildSummary truncates long replies internally`() {
         val longReply = "x".repeat(5000)
         val summary = BossCourier.buildSummary(

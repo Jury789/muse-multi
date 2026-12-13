@@ -88,9 +88,14 @@ fun WebViewWorkspaceScreen(
     onBackToAccounts: () -> Unit,
     onSwitchAccount: (MuseAccount) -> Unit,
     // True while the Boss courier/instruction drives a WebView:
-    // Back must not navigate the worker page away mid-run.
+    // reload/shortcuts stay locked, but Back goes HOME to the
+    // monitor panel (1.3.4-bos) instead of trapping Ambri here
+    // or navigating the worker page away mid-run.
     navigationLocked: Boolean = false,
     onNavigationLocked: () -> Unit = {},
+    // True when this profile is courier-driven: leaving the
+    // workspace must not pause its WebView.
+    keepWebViewAwake: Boolean = false,
     onSyncUsage: (WebView) -> Unit,
     onWebAction: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -123,7 +128,8 @@ fun WebViewWorkspaceScreen(
     BackHandler {
         val webView = currentWebView
         if (latestNavigationLocked) {
-            latestOnNavigationLocked()
+            // Monitor from home; never page-back the driven chat.
+            latestOnBackToAccounts()
         } else if (webView != null && webView.canGoBack()) {
             webView.goBack()
         } else {
@@ -156,7 +162,7 @@ fun WebViewWorkspaceScreen(
                     webView.onResume()
                 },
                 onRelease = { webView ->
-                    webView.onPause()
+                    if (!keepWebViewAwake) webView.onPause()
                     (webView.parent as? ViewGroup)?.removeView(webView)
                 }
             )
@@ -235,7 +241,11 @@ fun WebViewWorkspaceScreen(
                                 latestOnSwitchAccount(nextAccount)
                             },
                             onSyncUsage = {
-                                currentWebView?.let { latestOnSyncUsage(it) }
+                                if (latestNavigationLocked) {
+                                    latestOnNavigationLocked()
+                                } else {
+                                    currentWebView?.let { latestOnSyncUsage(it) }
+                                }
                             },
                             onWebAction = { testId ->
                                 if (latestNavigationLocked) latestOnNavigationLocked()

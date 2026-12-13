@@ -588,7 +588,7 @@ class MainActivity : ComponentActivity() {
         openAccount(target)
     }
 
-    private fun setDrivenAccountIds(ids: Set<String>) {
+    private fun updateDrivenAccountIds(ids: Set<String>) {
         drivenAccountIds = ids
         webViewManager.keepAwakeAccountIds = ids
         if (ids.isEmpty()) {
@@ -608,7 +608,7 @@ class MainActivity : ComponentActivity() {
                 webViewManager.pauseWebView(previousId)
             }
         }
-        setDrivenAccountIds(setOf(account.id))
+        updateDrivenAccountIds(setOf(account.id))
     }
 
     /**
@@ -1096,7 +1096,7 @@ class MainActivity : ComponentActivity() {
         courierCancelRequested = false
         courierInterruptedByBackground = false
         courierUiState = null
-        setDrivenAccountIds(setOf(boss.id))
+        updateDrivenAccountIds(setOf(boss.id))
         updateCourierUiState(
             stage = CourierStage.SENDING_BOSS_PROMPT,
             message = "Mengirim perintah ke Gemini — boleh pantau " +
@@ -1217,7 +1217,7 @@ class MainActivity : ComponentActivity() {
             } finally {
                 bossInstructionInFlight = false
                 if (!courierRunning) {
-                    setDrivenAccountIds(emptySet())
+                    updateDrivenAccountIds(emptySet())
                     scheduleHomeWebViewRest()
                 }
                 updateCourierUiState(
@@ -1396,7 +1396,7 @@ class MainActivity : ComponentActivity() {
         courierUiState = null
         webViewManager.evictProtectedAccountIds =
             setOf(boss.id) + workers.take(2).map { it.id }
-        setDrivenAccountIds(setOf(boss.id))
+        updateDrivenAccountIds(setOf(boss.id))
         if (rerunCompleted) {
             // Explicit re-run supersedes any stashed summary.
             stashedSummaryResults = emptyList()
@@ -1487,7 +1487,7 @@ class MainActivity : ComponentActivity() {
                         running = false
                     )
                     courierRunning = false
-                    setDrivenAccountIds(emptySet())
+                    updateDrivenAccountIds(emptySet())
                     scheduleHomeWebViewRest()
                     return@launch
                 }
@@ -1511,7 +1511,7 @@ class MainActivity : ComponentActivity() {
                     running = false
                 )
                 courierRunning = false
-                setDrivenAccountIds(emptySet())
+                updateDrivenAccountIds(emptySet())
                 scheduleHomeWebViewRest()
                 throw e
             } catch (e: Exception) {
@@ -1529,7 +1529,7 @@ class MainActivity : ComponentActivity() {
                     running = false
                 )
                 courierRunning = false
-                setDrivenAccountIds(emptySet())
+                updateDrivenAccountIds(emptySet())
                 scheduleHomeWebViewRest()
                 Toast.makeText(
                     this@MainActivity,
@@ -2078,7 +2078,7 @@ class MainActivity : ComponentActivity() {
                         persistCourierMemory()
                         courierRunning = false
                         if (!bossInstructionInFlight) {
-                            setDrivenAccountIds(emptySet())
+                            updateDrivenAccountIds(emptySet())
                             scheduleHomeWebViewRest()
                         }
                     }

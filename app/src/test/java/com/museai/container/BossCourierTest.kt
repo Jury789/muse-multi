@@ -422,8 +422,9 @@ class BossCourierTest {
 
     @Test
     fun `summary preserves result link beyond truncation`() {
-        val longReply = "x".repeat(5000) +
-            " https://files.example.com/hasil.mp4"
+        val longReply = "x".repeat(10000) +
+            " https://files.example.com/hasil.mp4 " +
+            "x".repeat(10000)
         val summary = BossCourier.buildSummary(
             listOf(CourierResult(CourierTask("t", "Muse 2"), longReply, true))
         )
@@ -442,11 +443,11 @@ class BossCourierTest {
 
     @Test
     fun `buildSummary truncates long replies internally`() {
-        val longReply = "x".repeat(5000)
+        val longReply = "x".repeat(20000)
         val summary = BossCourier.buildSummary(
             listOf(CourierResult(CourierTask("t", "Muse 1"), longReply, true))
         )
-        assertTrue(summary.length < 5000)
+        assertTrue(summary.length < 13000)
         assertTrue(summary.contains("dipotong"))
     }
 }

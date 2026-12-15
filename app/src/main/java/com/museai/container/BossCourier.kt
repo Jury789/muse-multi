@@ -46,7 +46,7 @@ data class CourierResult(
 object BossCourier {
 
     /** Max chars of one worker reply inside the summary (enforced here). */
-    const val SUMMARY_MAX_CHARS = 4000
+    const val SUMMARY_MAX_CHARS = 12000
 
     /**
      * Normalise a worker label for matching: "Muse 1", "muse1",
@@ -377,10 +377,18 @@ object BossCourier {
         }
     }
 
-    /** Cap a worker reply inside the summary so one long reply cannot flood Gemini. */
+    /**
+     * Cap a worker reply inside the summary, preserving head AND
+     * tail: the MP4 link + QC packet usually sit at the END, so
+     * head-only truncation lost them (live REVISI 2026-12-15).
+     */
     fun truncateForSummary(text: String, maxChars: Int = SUMMARY_MAX_CHARS): String {
         val clean = text.trim()
-        return if (clean.length <= maxChars) clean
-        else clean.take(maxChars) + "\n…(dipotong, balasan lengkap ada di chat pekerja)"
+        if (clean.length <= maxChars) return clean
+        val marker = "\n…(tengah dipotong, awal+akhir dipertahankan)…\n"
+        val keep = (maxChars - marker.length).coerceAtLeast(0)
+        val head = keep / 3
+        val tail = keep - head
+        return clean.take(head) + marker + clean.takeLast(tail)
     }
 }

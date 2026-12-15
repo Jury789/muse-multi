@@ -93,11 +93,13 @@ class MuseWebViewManager {
 
     /** Pause the global JS timers again after a home poll. */
     fun pauseTimersGlobal() {
+        if (keepAwakeAccountIds.isNotEmpty()) return
         val webView = cachedWebViews.values.firstOrNull() ?: return
         runOnMain { runCatching { webView.pauseTimers() } }
     }
 
     fun pauseWebView(accountId: String) {
+        if (accountId in keepAwakeAccountIds) return
         cachedWebViews[accountId]?.let { webView ->
             runOnMain { runCatching { webView.onPause() } }
         }
@@ -845,12 +847,15 @@ class MuseWebViewManager {
     }
 
     fun pauseAllWebViews() {
-        // Force-pause everything, including courier keep-awake
-        // profiles: this runs at home (no courier) and on app
-        // background (courier cancelled by MainActivity).
-        cachedWebViews.values.forEach { webView ->
-            runCatching { webView.onPause() }
+        // 1.3.8-bos: never pause courier keep-awake profiles or
+        // global JS timers while a run drives them, even if a
+        // stray home/background path calls this mid-run.
+        cachedWebViews.forEach { (id, webView) ->
+            if (id !in keepAwakeAccountIds) {
+                runCatching { webView.onPause() }
+            }
         }
+        if (keepAwakeAccountIds.isNotEmpty()) return
         // Heat fix (1.3.2-bos): also pause JS timers so the three
         // warm pages (Gemini + 2 Muse) truly rest at home / in the
         // background instead of running their observers and page

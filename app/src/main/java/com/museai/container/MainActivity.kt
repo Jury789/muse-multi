@@ -266,6 +266,21 @@ class MainActivity : ComponentActivity() {
     private var templateDuration by mutableIntStateOf(15)
     private var templateCta by mutableStateOf("Cek keranjang kuning")
     private var isAppForeground by mutableStateOf(true)
+    // 1.3.8-bos: physical activity resumed state, separate from
+    // isAppForeground (logical "may drive WebViews"). On a virtual
+    // display Ambri uses his main screen while Muse Multi runs
+    // here, so onPause must NOT cancel the courier/watch.
+    private var activityResumed = true
+    private fun courierWorkActive(): Boolean =
+        courierRunning || bossInstructionInFlight || bossReplyWatchActive
+    /** After a run ends while physically backgrounded, rest. */
+    private fun restIfBackgroundedAfterRun() {
+        if (!activityResumed && !courierWorkActive()) {
+            isAppForeground = false
+            webViewManager.appForeground = false
+            webViewManager.pauseAllWebViews()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -708,7 +723,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.3.7-bos"
+        }.getOrNull() ?: "1.3.8-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -786,6 +801,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         isAppForeground = true
         webViewManager.appForeground = true
         val currentId = activeAccountId
@@ -801,46 +817,25 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        isAppForeground = false
-        webViewManager.appForeground = false
-        // Courier guard: a courier run is a guided foreground run.
-        // If the app goes to the background, stop it instead of
-        // burning up to 180s per worker on paused WebViews. The
-        // run's finally block keeps the pending tasks and reports
-        // the run as paused/interrupted.
-        if (courierRunning) {
-            courierInterruptedByBackground = true
-            courierJob?.cancel()
-        }
-        // Same for the Boss instruction send: without this its
-        // composer polling would wake the global JS timers again
-        // and could send while the app is in the background.
-        if (bossInstructionInFlight) {
-            courierInterruptedByBackground = true
-            bossInstructionJob?.cancel()
-        }
-        if (bossReplyWatchActive) {
-            // Watch is foreground-only (heat); say so on the
-            // panel instead of silently dropping the reply wait.
-            logCourierEvent("WATCH_PAUSED_BACKGROUND")
-            pendingBossWatchQc = bossReplyWatchQc
-            bossReplyWatchGeneration++
-            bossReplyWatchJob?.cancel()
-            bossReplyWatchActive = false
-            setWorkStatus(
-                accounts.firstOrNull { it.isBoss }?.id ?: "",
-                ProfileWorkStatus.IDLE
-            )
-            updateCourierUiState(
-                stage = CourierStage.CANCELLED,
-                message = "Pemantauan balasan Gemini dijeda karena " +
-                    "aplikasi ke background. Buka lagi aplikasi / " +
-                    "profil Bos supaya antrean tugas muncul.",
-                running = false
-            )
-        }
+        activityResumed = false
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
+        if (courierWorkActive()) {
+            // 1.3.8-bos: do NOT cancel courier / Boss send / reply
+            // watch on background. Live 2026-12-15 (virtual
+            // display, Ambri on main screen): every round died
+            // code BACKGROUND at 85%, summary stashed, Muse 2
+            // reply truncated before its MP4 link, Gemini REVISI
+            // 3x. Keep logical foreground + driven WebViews awake
+            // until the run finishes; restIfBackgroundedAfterRun
+            // pauses everything then. Non-driven WebViews pause.
+            logCourierEvent("BACKGROUND_CONTINUE")
+            webViewManager.pauseOtherWebViews()
+            super.onPause()
+            return
+        }
+        isAppForeground = false
+        webViewManager.appForeground = false
         webViewManager.pauseAllWebViews()
         super.onPause()
     }
@@ -1089,12 +1084,15 @@ class MainActivity : ComponentActivity() {
      * for the whole courier run (heat).
      */
     private fun setActiveDrivenAccount(account: MuseAccount) {
-        drivenAccountIds.forEach { previousId ->
+        val previousIds = drivenAccountIds
+        // Narrow keep-awake FIRST: pauseWebView guards keepAwake,
+        // so pausing before narrowing was a no-op (QC2 Major).
+        updateDrivenAccountIds(setOf(account.id))
+        previousIds.forEach { previousId ->
             if (previousId != account.id && previousId != activeAccountId) {
                 webViewManager.pauseWebView(previousId)
             }
         }
-        updateDrivenAccountIds(setOf(account.id))
     }
 
     /**
@@ -1109,6 +1107,12 @@ class MainActivity : ComponentActivity() {
         clearlyFailedOverride: Boolean? = null
     ) {
         if (bossReplyWatchActive) return
+        // 1.3.8: run ended while physically backgrounded (virtual
+        // display): rest now instead of keeping timers awake.
+        if (!activityResumed && !courierWorkActive()) {
+            restIfBackgroundedAfterRun()
+            return
+        }
         homeRestJob?.cancel()
         if (activeAccountId != null) {
             // Ambri is watching a profile: pause the others only,
@@ -2162,7 +2166,7 @@ class MainActivity : ComponentActivity() {
         taskIndex: Int? = null,
         resumeStage: CourierStage,
         resumeMessage: String,
-        maxWaitMs: Long = Long.MAX_VALUE
+        maxWaitMs: Long = 600_000L
     ): Boolean {
         var card = refreshApprovalCard(account)
         if (card == null) return true
@@ -4909,8 +4913,8 @@ class MainActivity : ComponentActivity() {
         var stablePolls = 0
         var missingWebViewPolls = 0
         val startMs = SystemClock.elapsedRealtime()
-        var deadlineMs = startMs + 180_000L
-        var hardDeadlineMs = startMs + 600_000L
+        var deadlineMs = startMs + 300_000L
+        var hardDeadlineMs = startMs + 900_000L
         // 1.3.6-bos: time spent blocked on Ambri's approval
         // decision does not eat the reply budget (bounded).
         var approvalWaitMs = 0L
@@ -5067,7 +5071,7 @@ class MainActivity : ComponentActivity() {
             if (isNewReply && !generating) {
                 if (text == lastText) {
                     stablePolls++
-                    if (stablePolls >= 2) return text
+                    if (stablePolls >= 5) return text
                 } else {
                     stablePolls = 0
                 }

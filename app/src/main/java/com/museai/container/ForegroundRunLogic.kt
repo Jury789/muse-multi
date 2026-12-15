@@ -11,6 +11,9 @@ package com.museai.container
  * must be an official Android foreground service from the
  * first second of the run until the last stage ends, and
  * never while idle (heat/battery).
+ *
+ * Rebuild trigger: Run #14 failed on Maven Central
+ * HTTP 429 while resolving plugins, not on code.
  */
 object ForegroundRunLogic {
 

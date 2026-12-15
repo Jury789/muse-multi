@@ -1,3 +1,9 @@
+import com.android.build.gradle.AppExtension
+import com.android.build.gradle.internal.api.BaseVariantOutputImpl
+// Alias, not plain java.io.File: inside the task blocks
+// below, Gradle's `java` extension shadows the java
+// package, so java.io.File fails to resolve (CI #16).
+import java.io.File as IoFile
 import java.util.Properties
 
 plugins {
@@ -118,12 +124,25 @@ dependencies {
 // writes the identical bytes as app-debug.apk so the
 // existing workflow keeps uploading instead of finding
 // no file.
-androidComponents {
+// AGP 8.7.3: the new Variant API's VariantOutput has
+// no outputFileName (CI Run #16: Unresolved reference),
+// so renaming still goes through the legacy variant API,
+// which is deprecated but present in AGP 8.x. It is gone
+// under AGP 9 / android.newDsl, so this block must be
+// revisited on that upgrade. The legacy output type does
+// not expose outputFileName on its interface either; the
+// setter lives on BaseVariantOutputImpl, hence the cast.
+// The `android` accessor is typed as the new DSL
+// interface, which has no applicationVariants, so cast
+// to the legacy AppExtension that still provides it.
+(android as AppExtension).applicationVariants.all {
+    val variant = this
     // QC1 minor: debug variant only — a release build
     // must not silently inherit the debug APK name.
-    onVariants(selector().withBuildType("debug")) { variant ->
-        variant.outputs.forEach { output ->
-            output.outputFileName.set(versionedApkName)
+    if (variant.buildType.name == "debug") {
+        variant.outputs.all {
+            val output = this as BaseVariantOutputImpl
+            output.outputFileName = versionedApkName
         }
     }
 }
@@ -160,10 +179,10 @@ tasks.named("assembleDebug") {
         )
     )
     doFirst {
-        java.io.File(debugApkDir, "app-debug.apk").delete()
+        IoFile(debugApkDir, "app-debug.apk").delete()
     }
     doLast {
-        val versioned = java.io.File(debugApkDir, versionedApkName)
+        val versioned = IoFile(debugApkDir, versionedApkName)
         if (!versioned.exists()) {
             throw GradleException(
                 "assembleDebug: $versionedApkName missing; " +
@@ -171,7 +190,7 @@ tasks.named("assembleDebug") {
             )
         }
         versioned.copyTo(
-            java.io.File(debugApkDir, "app-debug.apk"),
+            IoFile(debugApkDir, "app-debug.apk"),
             overwrite = true
         )
     }

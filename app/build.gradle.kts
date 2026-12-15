@@ -156,7 +156,23 @@ dependencies {
 // doLast. The workflow runs assembleDebug, so the zip
 // still honestly contains app-debug.apk (identical
 // bytes to muse-multi-1.4.0-bos.apk beside it locally).
-tasks.named("assembleDebug") {
+//
+// CI Run #17: NOT tasks.named("assembleDebug") — named()
+// looks the task up immediately and throws
+// UnknownTaskException because AGP 8.7.3 only creates
+// assembleDebug after this script is evaluated.
+// matching{}.configureEach{} is lazy instead: the
+// predicate is a live filter, so it also catches the
+// task AGP registers later, and the configuration
+// action runs when assembleDebug is realized — before
+// the execution graph/up-to-date check, so the
+// inputs/outputs/doFirst/doLast below are registered
+// in time, exactly as with named(). assembleDebug is
+// a lifecycle task, so its actions run after its
+// dependencies (packageDebug) have produced the
+// versioned APK the doLast copies.
+tasks.matching { it.name == "assembleDebug" }
+    .configureEach {
     val debugApkDir = layout.buildDirectory
         .dir("outputs/apk/debug").get().asFile
     // QC2 minor: the doLast copy is part of this task's

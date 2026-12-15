@@ -1510,7 +1510,7 @@ class MainActivity : ComponentActivity() {
         probe: String
     ): JSONObject? {
         val jsonText = withTimeoutOrNull(5_000L) {
-            suspendCancellableCoroutine { cont ->
+            suspendCancellableCoroutine<String> { cont ->
                 webViewManager.doorKnockSnapshot(
                     profileId, isBoss, token, probe
                 ) { json ->
@@ -1534,7 +1534,7 @@ class MainActivity : ComponentActivity() {
         isBoss: Boolean
     ): Pair<Int, String> {
         val jsonText = withTimeoutOrNull(3_000L) {
-            suspendCancellableCoroutine { cont ->
+            suspendCancellableCoroutine<String> { cont ->
                 webViewManager.preSendReplySnapshot(
                     profileId, isBoss
                 ) { json ->

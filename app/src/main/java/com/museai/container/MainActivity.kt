@@ -273,9 +273,128 @@ class MainActivity : ComponentActivity() {
     private var activityResumed = true
     private fun courierWorkActive(): Boolean =
         courierRunning || bossInstructionInFlight || bossReplyWatchActive
+
+    // 1.3.9-bos: official foreground service for the whole
+    // run. Live 2026-12-15 (1.3.8, virtual display): pause
+    // logic alone still cancelled code BACKGROUND at 60%.
+    // Service starts at run start, updates with the honest
+    // stage percent, stops when the last stage ends; never
+    // while idle. Best-effort until proven live.
+    private var foregroundServiceRunning = false
+    private var foregroundServiceText = ""
+    private var foregroundServiceStartFailed = false
+    private var foregroundServiceStartRequestedAtMs = 0L
+    private var foregroundServiceFailureLogged = false
+    private var activityDestroyed = false
+
+    /**
+     * A run starting while the activity is physically
+     * paused (virtual display, Ambri on the main screen)
+     * may still drive WebViews: logical foreground follows
+     * the run + foreground service, not physical resume.
+     */
+    private fun beginForegroundRun() {
+        isAppForeground = ForegroundRunLogic.mayDriveWebViews(
+            activityResumed = activityResumed,
+            workActive = true
+        )
+        webViewManager.appForeground = true
+        foregroundServiceFailureLogged = false
+        foregroundServiceStartFailed = false
+        // Fresh run: never show the previous run's stage
+        // percent in the notification (QC1 minor).
+        syncForegroundService(freshRun = true)
+    }
+
+    private fun syncForegroundService(
+        freshRun: Boolean = false
+    ) {
+        // QC2 M2: a destroyed activity must never resurrect
+        // the service from a NonCancellable cleanup.
+        if (activityDestroyed) {
+            CourierForegroundService.stop(this)
+            foregroundServiceRunning = false
+            foregroundServiceText = ""
+            return
+        }
+        // QC1 M3: cross-check belief against the service's
+        // own flag. Grace window covers the async start;
+        // after it, a dead service is retried, not trusted.
+        if (foregroundServiceRunning &&
+            !CourierForegroundService.isRunning &&
+            SystemClock.elapsedRealtime() -
+                foregroundServiceStartRequestedAtMs > 5_000L
+        ) {
+            foregroundServiceRunning = false
+            foregroundServiceText = ""
+            if (!foregroundServiceFailureLogged) {
+                foregroundServiceFailureLogged = true
+                logCourierEvent("FGS_DIED_RETRY")
+            }
+        }
+        val panel = if (freshRun) null else courierUiState
+        val text = ForegroundRunLogic.notificationText(
+            stageLabel = panel?.progressLabel
+                ?: "Kurir Bos berjalan",
+            percent = panel?.progressPercent ?: 0
+        )
+        when (ForegroundRunLogic.decide(
+            workActive = courierWorkActive(),
+            serviceRunning = foregroundServiceRunning ||
+                CourierForegroundService.isRunning,
+            textChanged = text != foregroundServiceText
+        )) {
+            ForegroundRunLogic.Action.START,
+            ForegroundRunLogic.Action.UPDATE -> {
+                // Throttle refused-start retries in the
+                // periodic sync (watch/wait loops, QC2 M1).
+                if (foregroundServiceStartFailed &&
+                    SystemClock.elapsedRealtime() -
+                        foregroundServiceStartRequestedAtMs <
+                        15_000L
+                ) {
+                    return
+                }
+                foregroundServiceStartRequestedAtMs =
+                    SystemClock.elapsedRealtime()
+                val started = CourierForegroundService
+                    .startOrUpdate(this, text)
+                if (started) {
+                    if (!foregroundServiceRunning) {
+                        logCourierEvent("FGS_START")
+                    }
+                    foregroundServiceRunning = true
+                    foregroundServiceText = text
+                    foregroundServiceStartFailed = false
+                    foregroundServiceFailureLogged = false
+                } else {
+                    // Android refused the start/update
+                    // (background restriction). Run continues
+                    // best-effort; never block or cancel it.
+                    foregroundServiceStartFailed = true
+                    if (!foregroundServiceFailureLogged) {
+                        foregroundServiceFailureLogged = true
+                        logCourierEvent("FGS_START_FAILED")
+                    }
+                }
+            }
+            ForegroundRunLogic.Action.STOP -> {
+                CourierForegroundService.stop(this)
+                foregroundServiceRunning = false
+                foregroundServiceText = ""
+                logCourierEvent("FGS_STOP")
+            }
+            ForegroundRunLogic.Action.NONE -> Unit
+        }
+    }
+
     /** After a run ends while physically backgrounded, rest. */
     private fun restIfBackgroundedAfterRun() {
-        if (!activityResumed && !courierWorkActive()) {
+        if (ForegroundRunLogic.shouldRestAfterRun(
+                activityResumed = activityResumed,
+                workActive = courierWorkActive()
+            )
+        ) {
             isAppForeground = false
             webViewManager.appForeground = false
             webViewManager.pauseAllWebViews()
@@ -723,7 +842,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.3.8-bos"
+        }.getOrNull() ?: "1.3.9-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -768,6 +887,22 @@ class MainActivity : ComponentActivity() {
                         ?: ProfileWorkStatus.IDLE).label
             },
             courierLogLines = courierEventLog.toList() +
+                listOf(
+                    "FOREGROUND_SERVICE running=" +
+                        CourierForegroundService.isRunning +
+                        " belief=" + foregroundServiceRunning +
+                        " notifPermission=" +
+                        (Build.VERSION.SDK_INT <
+                            Build.VERSION_CODES.TIRAMISU ||
+                            ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission
+                                    .POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED) +
+                        " startFailed=" +
+                        foregroundServiceStartFailed +
+                        " activityResumed=" + activityResumed
+                ) +
                 if (lastCourierStopReason.isNotBlank()) {
                     listOf(
                         "STOP_REASON $lastCourierStopReason"
@@ -813,6 +948,7 @@ class MainActivity : ComponentActivity() {
         } else {
             refreshTelemetry(probeNetwork = false, checkCookies = true)
         }
+        syncForegroundService()
         maybeResumePendingBossWatch()
     }
 
@@ -829,7 +965,9 @@ class MainActivity : ComponentActivity() {
             // 3x. Keep logical foreground + driven WebViews awake
             // until the run finishes; restIfBackgroundedAfterRun
             // pauses everything then. Non-driven WebViews pause.
-            logCourierEvent("BACKGROUND_CONTINUE")
+            logCourierEvent("BACKGROUND_CONTINUE fgs=" +
+                CourierForegroundService.isRunning)
+            syncForegroundService()
             webViewManager.pauseOtherWebViews()
             super.onPause()
             return
@@ -1241,6 +1379,11 @@ class MainActivity : ComponentActivity() {
         if (!running && stage == CourierStage.COMPLETED) {
             lastPanelError = null
         }
+        // 1.3.9: keep the foreground-service notification on
+        // the honest stage/percent; no-op when no run/service.
+        if (foregroundServiceRunning || courierWorkActive()) {
+            syncForegroundService()
+        }
     }
 
     private fun addCourierResultUrls(
@@ -1330,11 +1473,13 @@ class MainActivity : ComponentActivity() {
         initialMessage: String,
         resumeEvidence: Boolean = false
     ) {
+        if (activityDestroyed) return
         bossReplyWatchJob?.cancel()
         val generation = ++bossReplyWatchGeneration
         pendingBossWatchQc = null
         bossReplyWatchQc = qcPhase
         bossReplyWatchActive = true
+        beginForegroundRun()
         homeRestJob?.cancel()
         updateDrivenAccountIds(setOf(boss.id))
         setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
@@ -1412,6 +1557,7 @@ class MainActivity : ComponentActivity() {
                             logCourierEvent("WATCH_AWAY_CAP")
                             break
                         }
+                        syncForegroundService()
                         delay(2_000L)
                         awayPausedMs += 2_000L
                         continue
@@ -1645,6 +1791,9 @@ class MainActivity : ComponentActivity() {
                         finished = true
                         break
                     }
+                    // QC2 M1: periodic FGS cross-check in
+                    // the longest silent phase.
+                    syncForegroundService()
                     delay(2_000L)
                 }
                 if (!finished && isAppForeground &&
@@ -1672,13 +1821,21 @@ class MainActivity : ComponentActivity() {
                 if (generation == bossReplyWatchGeneration) {
                     bossReplyWatchActive = false
                     bossReplyWatchQc = false
+                    // QC1 M1: clear keep-awake BEFORE resting,
+                    // or pauseAllWebViews skips the Boss page
+                    // and global timers run on in background.
                     if (!courierRunning &&
                         !bossInstructionInFlight
                     ) {
                         updateDrivenAccountIds(emptySet())
-                        if (isAppForeground) {
-                            scheduleHomeWebViewRest()
-                        }
+                    }
+                    syncForegroundService()
+                    restIfBackgroundedAfterRun()
+                    if (!courierRunning &&
+                        !bossInstructionInFlight &&
+                        isAppForeground
+                    ) {
+                        scheduleHomeWebViewRest()
                     }
                 }
             }
@@ -2231,6 +2388,7 @@ class MainActivity : ComponentActivity() {
                         "tetap antre. Tap Lihat profil."
                 return false
             }
+            syncForegroundService()
             delay(2_000L)
             card = refreshApprovalCard(account)
         }
@@ -2253,6 +2411,7 @@ class MainActivity : ComponentActivity() {
             bossReplyWatchGeneration++
             bossReplyWatchJob?.cancel()
             bossReplyWatchActive = false
+            syncForegroundService()
             accounts.firstOrNull { it.isBoss }?.let { boss ->
                 setWorkStatus(boss.id, ProfileWorkStatus.IDLE)
             }
@@ -2652,6 +2811,7 @@ class MainActivity : ComponentActivity() {
         }
         bossInstructionInFlight = true
         resetCourierLog()
+        beginForegroundRun()
         logCourierEvent("BOSS_PROMPT_START")
         courierCancelRequested = false
         courierInterruptedByBackground = false
@@ -2929,6 +3089,11 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+                // Watch (if started above) already acquired
+                // the service; this only stops it when no
+                // stage remains.
+                syncForegroundService()
+                restIfBackgroundedAfterRun()
             }
         }
     }
@@ -3159,6 +3324,7 @@ class MainActivity : ComponentActivity() {
         }
         courierRunning = true
         resetCourierLog()
+        beginForegroundRun()
         logCourierEvent(
             "COURIER_START rerun=$rerunCompleted " +
                 "tasks=${tasksToRun.size} " +
@@ -3238,6 +3404,8 @@ class MainActivity : ComponentActivity() {
                     )
                     courierRunning = false
                     updateDrivenAccountIds(emptySet())
+                    syncForegroundService()
+                    restIfBackgroundedAfterRun()
                     scheduleHomeWebViewRest()
                     return@launch
                 }
@@ -3305,6 +3473,8 @@ class MainActivity : ComponentActivity() {
                     )
                     courierRunning = false
                     updateDrivenAccountIds(emptySet())
+                    syncForegroundService()
+                    restIfBackgroundedAfterRun()
                     scheduleHomeWebViewRest()
                     return@launch
                 }
@@ -3329,6 +3499,8 @@ class MainActivity : ComponentActivity() {
                 )
                 courierRunning = false
                 updateDrivenAccountIds(emptySet())
+                syncForegroundService()
+                restIfBackgroundedAfterRun()
                 scheduleHomeWebViewRest()
                 throw e
             } catch (e: Exception) {
@@ -3353,6 +3525,8 @@ class MainActivity : ComponentActivity() {
                 )
                 courierRunning = false
                 updateDrivenAccountIds(emptySet())
+                syncForegroundService()
+                restIfBackgroundedAfterRun()
                 scheduleHomeWebViewRest()
                 Toast.makeText(
                     this@MainActivity,
@@ -3827,6 +4001,10 @@ class MainActivity : ComponentActivity() {
                 )
             } finally {
                 // Cleanup must always run, even on cancellation.
+                // QC1 M2: own finally so an exception inside
+                // cleanup can never leave courierRunning=true
+                // with the foreground service stuck on.
+                try {
                 withContext(NonCancellable) {
                     var summarySent = false
                     var summaryAmbiguous = false
@@ -4338,6 +4516,30 @@ class MainActivity : ComponentActivity() {
                             updateDrivenAccountIds(emptySet())
                             scheduleHomeWebViewRest()
                         }
+                        // QC watch (if started) holds the
+                        // service; stop only when idle.
+                        syncForegroundService()
+                        restIfBackgroundedAfterRun()
+                    }
+                }
+                } finally {
+                    if (courierRunning &&
+                        !bossReplyWatchActive &&
+                        !bossInstructionInFlight
+                    ) {
+                        courierRunning = false
+                    }
+                    // QC2 M3: clear keep-awake before rest
+                    // even on the exception path.
+                    if (!courierWorkActive()) {
+                        updateDrivenAccountIds(emptySet())
+                    }
+                    syncForegroundService()
+                    restIfBackgroundedAfterRun()
+                    if (!courierWorkActive() &&
+                        isAppForeground
+                    ) {
+                        scheduleHomeWebViewRest()
                     }
                 }
             }
@@ -4522,6 +4724,7 @@ class MainActivity : ComponentActivity() {
                 400L, deadlineMs - SystemClock.elapsedRealtime()
             )
             if (delayMs <= 0) break
+            syncForegroundService()
             delay(delayMs)
         }
         // Timed out: renderer wording only if it died during
@@ -4932,6 +5135,10 @@ class MainActivity : ComponentActivity() {
             startEpoch, webViewManager.rendererEpoch(workerId)
         )
         while (SystemClock.elapsedRealtime() < deadlineMs) {
+            // QC3 Major: periodic FGS cross-check in the
+            // longest courier phase (worker render wait),
+            // before every continue branch below.
+            syncForegroundService()
             // QC round 2 N1: plain suspend fun — see
             // waitForComposerReady for why bare `isActive` is wrong here.
             if (!currentCoroutineContext().isActive) return ""
@@ -5275,9 +5482,9 @@ class MainActivity : ComponentActivity() {
                 MuseNotificationHelper.EXTRA_OPEN_HOME, false
             ) == true
         ) {
-            if (activeAccountId != null &&
-                !courierRunning && !bossInstructionInFlight && !bossReplyWatchActive
-            ) {
+            if (activeAccountId != null) {
+                // returnToHome keeps driven profiles awake
+                // during a run; panel is the monitor.
                 returnToHome()
             }
             return
@@ -5301,7 +5508,15 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
+        // QC1 M2: never leave the foreground service up
+        // with no activity/run behind it.
         courierJob?.cancel()
+        bossInstructionJob?.cancel()
+        bossReplyWatchJob?.cancel()
+        CourierForegroundService.stop(this)
+        foregroundServiceRunning = false
+        foregroundServiceText = ""
         flushActiveSessionDuration()
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null

@@ -377,6 +377,9 @@ class BossCourierTest {
         assertTrue(prompt.contains("frame kunci yang sudah dia periksa sendiri"))
         assertTrue(prompt.contains("cek sinkronnya dengan storyboard Muse 1"))
         assertTrue(prompt.contains("jawab REVISI lalu keluarkan tepat 1 tugas revisi spesifik"))
+        // 1.4.1 fair division: revision goes to the owner
+        // of the problem (code -> Muse 1, render -> Muse 2).
+        assertTrue(prompt.contains("| UNTUK: Muse 1"))
         assertTrue(prompt.contains("| UNTUK: Muse 2"))
         assertTrue(prompt.contains("wajib tulis kata LOLOS"))
         assertTrue(prompt.contains("salin link unduhan MP4 dari Muse 2 persis"))

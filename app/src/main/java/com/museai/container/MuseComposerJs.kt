@@ -430,15 +430,20 @@ object MuseComposerJs {
         })()
     """.trimIndent().replace("__HOST_GUARD__", HOST_GUARD_JS)
 
+    // QC1-3: canonical extraction, same as the door-knock
+    // snapshot hash path, so reply text and reply hash can
+    // never disagree attached vs detached.
     private val REPLY_TEMPLATE = """
         (function(){
+          __CANONICAL__
           if(!__HOST_GUARD__) return '';
           var nodes=document.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i], [data-message-item][data-message-role="assistant"]');
           if(!nodes.length) return '';
-          var last=nodes[nodes.length-1];
-          return last.innerText ? last.innerText.trim() : '';
+          return dkCanonicalText(nodes[nodes.length-1]);
         })()
-    """.trimIndent().replace("__HOST_GUARD__", HOST_GUARD_JS)
+    """.trimIndent()
+        .replace("__CANONICAL__", DoorKnockJs.canonicalTextJs())
+        .replace("__HOST_GUARD__", HOST_GUARD_JS)
 
     private val DIAGNOSTICS_TEMPLATE = """
         (function(){

@@ -40,7 +40,23 @@ data class CourierResult(
     /** False when the target worker did not exist or the send failed. */
     val delivered: Boolean,
     /** True when retrying can never help (unknown worker): clear pending. */
-    val deterministicFailure: Boolean = false
+    val deterministicFailure: Boolean = false,
+    /**
+     * QC1-4: the send may have landed but no worker reply
+     * was received (ambiguous send, cancel before the
+     * wait, renderer death, still generating past the
+     * wait). Such a result is "delivered" for queue
+     * clearing, but its text is an app note, never code —
+     * it must never be chained as a handoff payload.
+     */
+    val ambiguousSend: Boolean = false,
+    /**
+     * QC1-4: courier run that produced this result
+     * (0 = legacy/unknown). A handoff only chains a
+     * result from the SAME run, so a stashed result from
+     * an older project can never leak into a render task.
+     */
+    val runId: Long = 0L
 )
 
 object BossCourier {
@@ -290,6 +306,531 @@ object BossCourier {
         return tasks
     }
 
+    /**
+     * QC1-3: canonical reply text, native side. The page
+     * JS extracts reply text with ONE layout-independent
+     * walker (DoorKnockJs dkCanonicalText) on every path —
+     * observer emit, native snapshot, door-knock snapshot,
+     * last-reply read — instead of innerText on the hosted
+     * page vs textContent when detached, which produced
+     * different hashes/identities for the same reply and
+     * re-queued verdicts after a clear. This mild native
+     * normalisation (line endings, nbsp, trailing spaces)
+     * is applied on top so any residual extraction variant
+     * hashes identically. Code indentation is preserved:
+     * lines are never trimmed on the left and inner
+     * spacing is untouched. QC2 M2: blank-line runs are
+     * NOT collapsed here — the page walker already
+     * collapses non-PRE blanks, so a 3+ newline run in
+     * page text is PRE code blank lines, and collapsing
+     * it native-side would re-break the code (and split
+     * the page/native evidence hash).
+     */
+    fun canonicalReplyText(text: String): String =
+        text.replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace('\u00A0', ' ')
+            .lines()
+            .joinToString("\n") { it.trimEnd() }
+            .trim()
+
+    /** Outcome of a handoff decision, for panel/log/summary. */
+    data class HandoffResult(
+        /** Effective task text to send. */
+        val text: String,
+        /** True when a Muse 1 payload was appended. */
+        val chained: Boolean,
+        /** True when the payload had to be cut to fit. */
+        val truncated: Boolean,
+        /** Chars of the source result before any cut. */
+        val sourceChars: Int,
+        /** Chars of payload actually appended. */
+        val includedChars: Int,
+        /**
+         * Machine-readable reason: CHAINED, CHAINED_TRUNCATED,
+         * NOT_RENDER_TASK, NO_MUSE1_THIS_RUN.
+         */
+        val reason: String,
+        /** Human warning for panel/log/Gemini, or "". */
+        val warning: String
+    )
+
+    /**
+     * 1.4.1-bos fair division chaining, QC1-4 hardened:
+     * Muse 2's render-only task needs Muse 1's complete
+     * HTML code, but Gemini wrote both tasks before Muse 1
+     * replied, so the code cannot be inside Muse 2's task
+     * text. The courier appends Muse 1's result — ONLY
+     * Muse 1, ONLY from this same run ([currentRunId]),
+     * ONLY a real delivered reply (never an ambiguous-send
+     * note, never a stashed older project, never Muse 2's
+     * own earlier result attached to a Muse 1 revision).
+     * Ordinary tasks are sent exactly as Gemini wrote them.
+     *
+     * Size: the whole effective task is bounded by
+     * [MAX_CHAINED_TASK_CHARS]. An over-long Muse 1 reply
+     * first shrinks to its code block / HTML document; if
+     * it still does not fit, the cut is explicit — a
+     * warning marker in the task text telling Muse 2 the
+     * code is incomplete, plus [HandoffResult.warning] for
+     * the panel, the courier log and the Gemini summary.
+     * Head+tail truncation is never applied silently to
+     * HTML again (it produced broken code with no signal).
+     */
+    /**
+     * True for a Muse 2 render task asking for Muse 1
+     * code. QC2 minor: paraphrase-tolerant (Gemini does
+     * not always use the template wording), but ONLY for
+     * Muse 2 — a Muse 1 task mentioning render/code is
+     * never a handoff target. Needs BOTH a render verb
+     * and a Muse 1 code reference, so an ordinary Muse 2
+     * task that merely mentions rendering its own work
+     * does not chain.
+     */
+    fun isRenderHandoffTask(task: CourierTask): Boolean {
+        if (normalizeLabel(task.targetLabel) != "muse2") {
+            return false
+        }
+        val lower = task.taskText.lowercase()
+        val renderVerb = lower.contains("me-render") ||
+            lower.contains("merender") ||
+            lower.contains("render saja") ||
+            lower.contains("renderkan") ||
+            lower.contains("render kode") ||
+            lower.contains("render html") ||
+            lower.contains("render animasi") ||
+            lower.contains("jadikan mp4") ||
+            lower.contains("jadi mp4") ||
+            lower.contains("ekspor mp4") ||
+            lower.contains("export mp4") ||
+            lower.contains("render ke mp4") ||
+            lower.contains("render menjadi")
+        val muse1CodeRef = lower.contains("muse 1") ||
+            lower.contains("muse1")
+        val codeRef = lower.contains("kode") ||
+            lower.contains("html") ||
+            lower.contains("hasil muse")
+        return renderVerb && muse1CodeRef && codeRef
+    }
+
+    /**
+     * QC2 M3: chars of embedded code that count as "the
+     * code is already in the task". A complete HTML
+     * animation is far longer than this; a short example
+     * snippet Gemini included for reference is not.
+     */
+    const val EMBEDDED_CODE_MIN_CHARS = 1200
+
+    /**
+     * True when the task text itself already carries the
+     * complete code (long fenced block or HTML document
+     * span) — the legitimate REVISI shape where Gemini
+     * pastes Muse 1's HTML into the single Muse 2
+     * revision task (BossTemplates QC instruction). Such
+     * a task must not be rejected as NO_MUSE1_THIS_RUN.
+     *
+     * QC3 M-1: length alone is not code. The template
+     * render task carries the final naskah/storyboard for
+     * sync-checking, often fenced and >= 1200 chars; that
+     * prose used to count as "embedded code" and silently
+     * blocked chaining Muse 1's real code from this run.
+     * A candidate only counts when it also LOOKS like
+     * HTML/code ([looksLikeCode]). Every candidate is
+     * checked (all fenced blocks plus the unfenced HTML
+     * span), so a small example fence can no longer hide
+     * a large unfenced HTML document behind it.
+     */
+    fun hasEmbeddedCode(taskText: String): Boolean =
+        codePayloadCandidates(taskText).any { payload ->
+            payload.length >= EMBEDDED_CODE_MIN_CHARS &&
+                looksLikeCode(payload)
+        }
+
+    /**
+     * QC3 M-1: does this payload look like HTML/code, as
+     * opposed to naskah/storyboard prose? Needs two
+     * independent code signals (tags, JS keywords, DOM/
+     * canvas APIs, code punctuation, CSS rules), or one
+     * unmistakable HTML document marker pair. Prose with
+     * dialogue, timestamps and colons hits at most one.
+     */
+    private fun looksLikeCode(payload: String): Boolean {
+        val lower = payload.lowercase()
+        // Unmistakable HTML document shape.
+        if ((lower.contains("<!doctype html") ||
+                lower.contains("<html")) &&
+            lower.contains("</html>")
+        ) {
+            return true
+        }
+        var signals = 0
+        // Several HTML tags (open or close).
+        if (Regex("""</?[a-z][a-z0-9-]*(\s[^>]*)?>""")
+                .findAll(lower).count() >= 3
+        ) {
+            signals++
+        }
+        // JS declarations / functions, more than a mention.
+        if (Regex(
+                """\b(function|const|let|var|return|class)\b"""
+            ).findAll(lower).count() >= 2
+        ) {
+            signals++
+        }
+        // DOM / canvas / animation APIs or arrow functions.
+        if (lower.contains("document.") ||
+            lower.contains("window.") ||
+            lower.contains("getcontext") ||
+            lower.contains("requestanimationframe") ||
+            lower.contains("addeventlistener") ||
+            payload.contains("=>")
+        ) {
+            signals++
+        }
+        // Lines ending like code statements/blocks.
+        if (payload.lines().count { line ->
+                val trimmed = line.trimEnd()
+                trimmed.endsWith(";") ||
+                    trimmed.endsWith("{") ||
+                    trimmed.endsWith("}")
+            } >= 3
+        ) {
+            signals++
+        }
+        // CSS rule shape: selector { prop: value; } or
+        // several known properties.
+        if (Regex("""[.#][\w-]+\s*\{""").containsMatchIn(payload) ||
+            Regex(
+                """\b(width|height|background|color|""" +
+                    """font-size|position|margin|padding)\s*:"""
+            ).findAll(lower).count() >= 2
+        ) {
+            signals++
+        }
+        return signals >= 2
+    }
+
+    /**
+     * QC2 M3: hard bound for EVERY effective task text,
+     * whatever path produced it (plain 70k task, embedded
+     * code, chained payload + notes). Over-long text is
+     * cut with an explicit marker, never silently.
+     */
+    private fun boundTaskText(
+        text: String,
+        marker: String
+    ): Pair<String, Boolean> {
+        if (text.length <= MAX_CHAINED_TASK_CHARS) {
+            return text to false
+        }
+        val keep = (MAX_CHAINED_TASK_CHARS -
+            marker.length).coerceAtLeast(0)
+        return text.take(keep) + marker to true
+    }
+
+    private val TASK_TRUNCATED_MARKER =
+        "\n\n⚠ TUGAS TERPOTONG OLEH KURIR: isi tugas " +
+            "asli melebihi batas kirim " +
+            "$MAX_CHAINED_TASK_CHARS karakter dan " +
+            "dipotong di sini. Bagian yang hilang TIDAK " +
+            "ikut — laporkan ke Gemini bahwa tugas " +
+            "terpotong dan minta dipecah lebih kecil."
+
+    /**
+     * QC1 minor: Muse 1 before Muse 2. When one queue
+     * holds both a Muse 1 task and a Muse 2 render-handoff
+     * task, Muse 1 runs first (stable within each group),
+     * whatever order Gemini wrote — otherwise the render
+     * task can never receive the code from this run.
+     * Queues without that pair keep Gemini's order exactly.
+     */
+    fun orderTasksForHandoff(
+        tasks: List<CourierTask>
+    ): List<CourierTask> {
+        val hasRender = tasks.any { isRenderHandoffTask(it) }
+        val hasMuse1 = tasks.any {
+            normalizeLabel(it.targetLabel) == "muse1"
+        }
+        if (!hasRender || !hasMuse1) return tasks
+        return tasks.sortedBy { task ->
+            when {
+                normalizeLabel(task.targetLabel) == "muse1" -> 0
+                isRenderHandoffTask(task) -> 2
+                else -> 1
+            }
+        }
+    }
+
+    fun chainedHandoff(
+        task: CourierTask,
+        priorResults: List<CourierResult>,
+        currentRunId: Long = 0L
+    ): HandoffResult {
+        if (!isRenderHandoffTask(task)) {
+            // QC2 M3: even a plain task is hard-bounded;
+            // a 70k Gemini task used to sail past 65k.
+            val (bounded, wasCut) = boundTaskText(
+                task.taskText, TASK_TRUNCATED_MARKER
+            )
+            return HandoffResult(
+                text = bounded,
+                chained = false,
+                truncated = wasCut,
+                sourceChars = task.taskText.length,
+                includedChars = bounded.length,
+                reason = if (wasCut) {
+                    "NOT_RENDER_TASK_TRUNCATED"
+                } else {
+                    "NOT_RENDER_TASK"
+                },
+                warning = if (wasCut) {
+                    "Tugas ${task.targetLabel} terpotong " +
+                        "kurir: asli " +
+                        "${task.taskText.length} karakter, " +
+                        "batas total " +
+                        "$MAX_CHAINED_TASK_CHARS."
+                } else {
+                    ""
+                }
+            )
+        }
+        // QC3 M-1: this run's Muse 1 source wins first.
+        // The template render task legitimately carries
+        // the naskah/storyboard (often a long fence), and
+        // checking "embedded code" before the source let
+        // that prose silently block chaining. Embedded
+        // code is only consulted below, when there is NO
+        // Muse 1 source from this run.
+        val source = priorResults.lastOrNull { result ->
+            result.delivered &&
+                !result.ambiguousSend &&
+                result.resultText.isNotBlank() &&
+                normalizeLabel(result.task.targetLabel) ==
+                "muse1" &&
+                // Same run only. runId 0 = legacy result;
+                // it only chains when the caller also has
+                // no run id (unit tests / old stash shape),
+                // never into a numbered live run.
+                result.runId == currentRunId
+        }
+        if (source == null) {
+            if (hasEmbeddedCode(task.taskText)) {
+                // QC2 M3 + QC3 M-1: legitimate revision
+                // shape — no Muse 1 result this run, but
+                // Gemini pasted the complete HTML/code
+                // into this Muse 2 task itself. No
+                // warning, no duplicate payload appended.
+                // Still hard-bounded with explicit marker.
+                val (bounded, wasCut) = boundTaskText(
+                    task.taskText, TASK_TRUNCATED_MARKER
+                )
+                return HandoffResult(
+                    text = bounded,
+                    chained = false,
+                    truncated = wasCut,
+                    sourceChars = task.taskText.length,
+                    includedChars = bounded.length,
+                    reason = if (wasCut) {
+                        "EMBEDDED_CODE_TRUNCATED"
+                    } else {
+                        "EMBEDDED_CODE"
+                    },
+                    warning = if (wasCut) {
+                        "Tugas render Muse 2 berisi kode " +
+                            "tertanam tapi terpotong kurir: " +
+                            "asli ${task.taskText.length} " +
+                            "karakter, batas total " +
+                            "$MAX_CHAINED_TASK_CHARS. Muse 2 " +
+                            "diinstruksikan melapor, bukan " +
+                            "render kode rusak."
+                    } else {
+                        ""
+                    }
+                )
+            }
+            val warning = "Tugas render Muse 2 tidak " +
+                "mendapat kode Muse 1 dari run ini " +
+                "(Muse 1 belum jalan di run ini, hasilnya " +
+                "ambigu, atau urutan tugas terbalik). " +
+                "Muse 2 harus melaporkan kode tidak ada, " +
+                "bukan ngoding sendiri."
+            val (bounded, wasCut) = boundTaskText(
+                task.taskText +
+                    "\n\nCATATAN KURIR: " + warning,
+                TASK_TRUNCATED_MARKER
+            )
+            return HandoffResult(
+                text = bounded,
+                chained = false,
+                truncated = wasCut,
+                sourceChars = task.taskText.length,
+                includedChars = bounded.length,
+                reason = "NO_MUSE1_THIS_RUN",
+                warning = warning
+            )
+        }
+        val header = "\n\nKODE/HASIL DARI MUSE 1 RUN INI " +
+            "(diteruskan kurir, ini bahan render kamu; " +
+            "pakai persis, jangan ngoding ulang):\n"
+        val budget = (MAX_CHAINED_TASK_CHARS -
+            task.taskText.length - header.length)
+            .coerceAtLeast(0)
+        val full = source.resultText.trim()
+        var payload = full
+        var extracted = false
+        if (payload.length > budget) {
+            extractCodePayload(full)?.let { code ->
+                if (code.length < payload.length) {
+                    payload = code
+                    extracted = true
+                }
+            }
+        }
+        var truncated = false
+        var marker = ""
+        if (payload.length > budget) {
+            truncated = true
+            marker = "\n\n⚠ KODE TERPOTONG OLEH KURIR: " +
+                "hasil Muse 1 asli ${full.length} karakter, " +
+                "yang diteruskan hanya sebagian karena " +
+                "batas kirim. Kode ini TIDAK UTUH — jangan " +
+                "render, laporkan ke Gemini bahwa kode " +
+                "Muse 1 terpotong dan minta tugas kode " +
+                "dipecah lebih kecil."
+            val keep = (budget - marker.length)
+                .coerceAtLeast(0)
+            payload = payload.take(keep)
+        }
+        var extractNote = if (extracted && !truncated) {
+            "\n\nCATATAN KURIR: balasan Muse 1 terlalu " +
+                "panjang untuk diteruskan utuh; yang " +
+                "diteruskan hanya blok kodenya " +
+                "(${payload.length} dari ${full.length} " +
+                "karakter). Storyboard/teks lain Muse 1 " +
+                "tidak ikut."
+        } else {
+            ""
+        }
+        // QC2 M3: the extract note itself counts toward
+        // the 65k total. Never shave the code tail to fit
+        // a note (silent code damage): drop the note
+        // instead — the panel/summary warning still tells
+        // Gemini only the code block was forwarded.
+        val totalWithNote = task.taskText.length +
+            header.length + payload.length +
+            marker.length + extractNote.length
+        if (totalWithNote > MAX_CHAINED_TASK_CHARS) {
+            extractNote = ""
+        }
+        // QC3 B1: bound FIRST — the warning below reads
+        // boundCut, which used to be declared after the
+        // warning (compile error). Warning precedence is
+        // unchanged: payload truncation (code incomplete)
+        // outranks a total-bound cut, which outranks the
+        // extracted-code-block note.
+        val (boundedText, boundCut) = boundTaskText(
+            task.taskText + header + payload +
+                marker + extractNote,
+            TASK_TRUNCATED_MARKER
+        )
+        val warning = when {
+            truncated -> "Kode Muse 1 terpotong saat " +
+                "diteruskan ke Muse 2 (asli " +
+                "${full.length} karakter, batas total " +
+                "$MAX_CHAINED_TASK_CHARS). Muse 2 " +
+                "diinstruksikan melapor, bukan render " +
+                "kode rusak."
+            boundCut -> "Tugas render Muse 2 terpotong " +
+                "kurir pada batas total " +
+                "$MAX_CHAINED_TASK_CHARS karakter."
+            extracted -> "Balasan Muse 1 diteruskan ke " +
+                "Muse 2 hanya blok kodenya " +
+                "(${payload.length}/${full.length} " +
+                "karakter) supaya muat batas kirim."
+            else -> ""
+        }
+        return HandoffResult(
+            text = boundedText,
+            chained = true,
+            truncated = truncated || boundCut,
+            sourceChars = full.length,
+            includedChars = payload.length,
+            reason = if (truncated || boundCut) {
+                "CHAINED_TRUNCATED"
+            } else {
+                "CHAINED"
+            },
+            warning = warning
+        )
+    }
+
+    /**
+     * Every code-payload candidate in [text]: each fenced
+     * block plus the unfenced HTML document span, if any.
+     * QC3 M-1: candidates are collected side by side —
+     * the old fenced-first extraction let a small example
+     * fence hide a large unfenced HTML document, and let
+     * a long fenced storyboard pose as the code payload.
+     */
+    private fun codePayloadCandidates(
+        text: String
+    ): List<String> {
+        val candidates = Regex(
+            "```[a-zA-Z0-9_-]*\\n(.*?)```",
+            RegexOption.DOT_MATCHES_ALL
+        ).findAll(text)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotBlank() }
+            .toMutableList()
+        val lower = text.lowercase()
+        val start = lower.indexOf("<!doctype html")
+            .takeIf { it >= 0 } ?: lower.indexOf("<html")
+        if (start >= 0) {
+            val end = lower.lastIndexOf("</html>")
+            if (end > start) {
+                candidates += text.substring(
+                    start, end + 7
+                ).trim()
+            }
+        }
+        return candidates
+    }
+
+    /**
+     * Payload used to shrink an over-long Muse 1 reply
+     * before any explicit truncation: the largest
+     * candidate that looks like code, else the largest
+     * candidate at all (legacy behaviour for replies
+     * whose code shape the heuristic does not recognise),
+     * else null.
+     */
+    private fun extractCodePayload(text: String): String? {
+        val candidates = codePayloadCandidates(text)
+        return candidates
+            .filter { looksLikeCode(it) }
+            .maxByOrNull { it.length }
+            ?: candidates.maxByOrNull { it.length }
+    }
+
+    /** String-only wrapper kept for existing callers/tests. */
+    fun chainedTaskText(
+        task: CourierTask,
+        priorResults: List<CourierResult>,
+        currentRunId: Long = 0L
+    ): String = chainedHandoff(
+        task, priorResults, currentRunId
+    ).text
+
+    /** Cap for one chained handoff payload in a task send. */
+    const val MAX_HANDOFF_CHARS = 60_000
+
+    /**
+     * QC1-4 total bound: task text + header + payload +
+     * markers never exceed this, however long Gemini's
+     * task or Muse 1's reply is.
+     */
+    const val MAX_CHAINED_TASK_CHARS = 65_000
+
     /** Find the worker account label matching a task's UNTUK label, or null. */
     fun resolveWorker(task: CourierTask, workerLabels: List<String>): String? {
         val wanted = normalizeLabel(task.targetLabel)
@@ -301,10 +842,25 @@ object BossCourier {
      * workers replied, so Gemini can QC / summarise / ask for revisions.
      * Each worker reply is truncated internally to SUMMARY_MAX_CHARS.
      */
-    fun buildSummary(results: List<CourierResult>): String {
-        if (results.isEmpty()) return "Tidak ada tugas yang dijalankan."
+    fun buildSummary(
+        results: List<CourierResult>,
+        warnings: List<String> = emptyList()
+    ): String {
+        if (results.isEmpty() && warnings.isEmpty()) {
+            return "Tidak ada tugas yang dijalankan."
+        }
         return buildString {
             appendLine("Hasil dari para pekerja:")
+            // QC1-4: handoff problems (truncated code,
+            // missing Muse 1 result) are told to Gemini
+            // explicitly, never left for it to guess from
+            // a broken render.
+            warnings.filter { it.isNotBlank() }
+                .distinct()
+                .forEach { warning ->
+                    appendLine()
+                    appendLine("⚠ CATATAN KURIR: $warning")
+                }
             results.forEach { result ->
                 appendLine()
                 val reply = truncateForSummary(result.resultText)

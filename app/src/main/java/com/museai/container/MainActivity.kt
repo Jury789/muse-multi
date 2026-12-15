@@ -84,6 +84,15 @@ private const val KEY_COMPLETED_TASKS = "completed_courier_tasks"
 private const val KEY_COMPLETED_SOURCES = "completed_source_fingerprints"
 private const val KEY_PENDING_WATCH_QC = "pending_boss_watch_qc"
 private const val KEY_PENDING_WATCH_AT = "pending_boss_watch_at"
+// QC3 M-2: queue/verdict baseline captured when the watch
+// was parked, so resume fast-settle only fires on evidence
+// that changed during the interruption. Verdict stamp is
+// elapsedRealtime (same boot comparable; after a reboot it
+// can only read as "not changed", the safe direction).
+private const val KEY_PENDING_WATCH_BASE_PENDING =
+    "pending_boss_watch_base_pending"
+private const val KEY_PENDING_WATCH_BASE_VERDICT_AT =
+    "pending_boss_watch_base_verdict_at"
 // 1.4.0-bos: count-free text hashes of Boss replies whose
 // TUGAS were already queued, so an observer re-emit with a
 // changed model-response node count (or after a restart)
@@ -212,6 +221,13 @@ class MainActivity : ComponentActivity() {
     private var bossReplyWatchQc = false
     private var bossReplyWatchGeneration = 0
     private var pendingBossWatchSetAtMs: Long = 0L
+    // QC3 M-2: baseline at park time (see
+    // parkPendingBossWatch). Persisted with the parked
+    // watch so a process-death resume compares against
+    // the same baseline, not against whatever old queue/
+    // verdict happens to be on home at resume time.
+    private var pendingBossWatchBasePending: Int = 0
+    private var pendingBossWatchBaseVerdictAtMs: Long = 0L
     private var suppressPendingWatchPersist = false
     private var pendingBossWatchQc: Boolean? = null
         set(value) {
@@ -220,6 +236,10 @@ class MainActivity : ComponentActivity() {
             pendingBossWatchSetAtMs =
                 if (value == null) 0L
                 else System.currentTimeMillis()
+            if (value == null) {
+                pendingBossWatchBasePending = 0
+                pendingBossWatchBaseVerdictAtMs = 0L
+            }
             runCatching {
                 val edit = getSharedPreferences(
                     BOSS_COURIER_PREFS, Context.MODE_PRIVATE
@@ -227,18 +247,109 @@ class MainActivity : ComponentActivity() {
                 if (value == null) {
                     edit.remove(KEY_PENDING_WATCH_QC)
                         .remove(KEY_PENDING_WATCH_AT)
+                        .remove(KEY_PENDING_WATCH_BASE_PENDING)
+                        .remove(
+                            KEY_PENDING_WATCH_BASE_VERDICT_AT
+                        )
                 } else {
                     edit.putBoolean(KEY_PENDING_WATCH_QC, value)
                         .putLong(
                             KEY_PENDING_WATCH_AT,
                             System.currentTimeMillis()
                         )
+                        .putInt(
+                            KEY_PENDING_WATCH_BASE_PENDING,
+                            pendingBossWatchBasePending
+                        )
+                        .putLong(
+                            KEY_PENDING_WATCH_BASE_VERDICT_AT,
+                            pendingBossWatchBaseVerdictAtMs
+                        )
                 }
                 edit.commit()
             }
         }
+
+    /**
+     * QC3 M-2: park a Boss-reply watch for resume,
+     * capturing the queue/verdict baseline AT PARK TIME.
+     * Resume fast-settle compares against this baseline,
+     * so a leftover queue or old verdict that already
+     * existed before the interruption can never settle
+     * the resumed watch as if it were new evidence.
+     */
+    private fun parkPendingBossWatch(qcPhase: Boolean) {
+        pendingBossWatchBasePending = bossPendingTasks.size
+        pendingBossWatchBaseVerdictAtMs =
+            lastBossQcVerdictAtMs
+        pendingBossWatchQc = qcPhase
+    }
     private var lastBossQcVerdict: String? = null
     private var lastBossQcVerdictAtMs: Long = 0L
+    // 1.4.1-bos always-on Boss observer (manual commands
+    // included): native debounced loop while the Boss
+    // profile is warm + bounded background watch under the
+    // FGS. See BossObserverLogic for the root cause.
+    private var bossObserverJob: Job? = null
+    private var bossObserverActive by mutableStateOf(false)
+    private var bossBackgroundWatchActive = false
+    private var bossBackgroundSinceMs: Long = 0L
+    private var bossObserverGenerating by
+        mutableStateOf<Boolean?>(null)
+    private var bossObserverFedHash: String = ""
+    // QC1-1: bound manual-send evidence (baseline +
+    // expiry), never a bare boolean. Armed by the native
+    // loop / adopted from the page observer, consumed
+    // only by a reply provably after its baseline.
+    private var bossManualEvidence:
+        BossObserverLogic.ManualEvidence? = null
+    // QC2 M1: baselines whose evidence was consumed or
+    // cleared. Page-side evidence used to survive native
+    // consumption, get re-adopted from the next snapshot,
+    // and re-queue a cleared reply on a lazy-load count
+    // rise. Consuming now clears the page copy AND
+    // remembers the baseline; adoption/application refuse
+    // a consumed baseline even if a page copy resurfaces.
+    private val bossEvidenceConsumedBaselines =
+        linkedSetOf<String>()
+
+    /**
+     * QC2 M1: consume/clear bound evidence everywhere:
+     * remember every known baseline (native + page),
+     * null the native copy, clear the page copy.
+     */
+    private fun consumeBossEvidence(
+        bossAccountId: String?,
+        vararg evidences:
+            BossObserverLogic.ManualEvidence?
+    ) {
+        (evidences.toList() + bossManualEvidence)
+            .filterNotNull()
+            .forEach { evidence ->
+                bossEvidenceConsumedBaselines +=
+                    BossObserverLogic
+                        .evidenceBaselineKey(evidence)
+            }
+        while (bossEvidenceConsumedBaselines.size >
+            BossObserverLogic.MAX_CONSUMED_BASELINES
+        ) {
+            bossEvidenceConsumedBaselines.remove(
+                bossEvidenceConsumedBaselines.first()
+            )
+        }
+        bossManualEvidence = null
+        bossAccountId?.let {
+            webViewManager.clearBossEvidence(it)
+        }
+    }
+    // QC1-5: wakes the observer loop out of an idle
+    // backoff delay on resume / Boss open / return home.
+    private val bossObserverWake =
+        Channel<Unit>(Channel.CONFLATED)
+    // QC1-4: monotonic courier run id; handoff payloads
+    // only chain results stamped with the current run.
+    private var courierRunSequence: Long = 0L
+    private var lastBossVerdictReason: String = ""
     // 1.3.7-bos — structured courier event log + stop reason, so
     // a cancelled run always says why (kipas-mini cancelled with
     // no card and no recorded cause). App-generated wording and
@@ -360,7 +471,8 @@ class MainActivity : ComponentActivity() {
     // here, so onPause must NOT cancel the courier/watch.
     private var activityResumed = true
     private fun courierWorkActive(): Boolean =
-        courierRunning || bossInstructionInFlight || bossReplyWatchActive
+        courierRunning || bossInstructionInFlight ||
+            bossReplyWatchActive || bossBackgroundWatchActive
 
     // 1.3.9-bos: official foreground service for the whole
     // run. Live 2026-12-15 (1.3.8, virtual display): pause
@@ -423,7 +535,15 @@ class MainActivity : ComponentActivity() {
         val panel = if (freshRun) null else courierUiState
         val text = ForegroundRunLogic.notificationText(
             stageLabel = panel?.progressLabel
-                ?: "Kurir Bos berjalan",
+                ?: if (bossBackgroundWatchActive &&
+                    !courierRunning &&
+                    !bossInstructionInFlight &&
+                    !bossReplyWatchActive
+                ) {
+                    "Memantau balasan Gemini"
+                } else {
+                    "Kurir Bos berjalan"
+                },
             percent = panel?.progressPercent ?: 0
         )
         when (ForegroundRunLogic.decide(
@@ -535,10 +655,27 @@ class MainActivity : ComponentActivity() {
                 pendingBossWatchQc =
                     prefs.getBoolean(KEY_PENDING_WATCH_QC, false)
                 pendingBossWatchSetAtMs = at
+                // QC3 M-2: restore the park-time baseline.
+                // Legacy prefs (parked by an older build)
+                // have none: fall back to the CURRENT
+                // queue/verdict state, so old evidence can
+                // never fast-settle — the resumed watch
+                // simply watches for genuinely new evidence.
+                pendingBossWatchBasePending = prefs.getInt(
+                    KEY_PENDING_WATCH_BASE_PENDING,
+                    bossPendingTasks.size
+                )
+                pendingBossWatchBaseVerdictAtMs = prefs.getLong(
+                    KEY_PENDING_WATCH_BASE_VERDICT_AT,
+                    lastBossQcVerdictAtMs
+                )
                 suppressPendingWatchPersist = false
             } else if (prefs.contains(KEY_PENDING_WATCH_QC)) {
                 prefs.edit().remove(KEY_PENDING_WATCH_QC)
-                    .remove(KEY_PENDING_WATCH_AT).commit()
+                    .remove(KEY_PENDING_WATCH_AT)
+                    .remove(KEY_PENDING_WATCH_BASE_PENDING)
+                    .remove(KEY_PENDING_WATCH_BASE_VERDICT_AT)
+                    .commit()
             }
         }
         telemetryCollector = TelemetryCollector(this)
@@ -612,11 +749,28 @@ class MainActivity : ComponentActivity() {
                     val drivenAccount = accounts.firstOrNull {
                         it.id in drivenAccountIds
                     }
-                    if (drivenAccount != null &&
-                        (courierRunning || bossInstructionInFlight || bossReplyWatchActive)
+                    // 1.4.1: while the always-on Boss observer
+                    // runs at home, host the warm Boss page
+                    // behind home (real layout size) so its
+                    // observer/snapshot read a laid-out page
+                    // and a manual TUGAS queues here. A driven
+                    // courier/watch profile takes the host.
+                    val observedBoss = accounts.firstOrNull {
+                        it.isBoss && bossObserverActive &&
+                            it.id in warmAccountIds
+                    }
+                    val hostedAccount = if (
+                        courierRunning ||
+                        bossInstructionInFlight ||
+                        bossReplyWatchActive
                     ) {
-                        key(drivenAccount.id, drivenRenderEpoch) {
-                            DrivenWebViewHost(drivenAccount)
+                        drivenAccount
+                    } else {
+                        observedBoss
+                    }
+                    if (hostedAccount != null) {
+                        key(hostedAccount.id, drivenRenderEpoch) {
+                            DrivenWebViewHost(hostedAccount)
                         }
                     }
                     AccountSwitcherScreen(
@@ -724,6 +878,9 @@ class MainActivity : ComponentActivity() {
                                 onShowFileChooser = ::launchFileChooser
                             ).also {
                                 warmAccountIds = webViewManager.warmAccountIds
+                                if (account.isBoss) {
+                                    ensureBossObserver()
+                                }
                             }
                         },
                         onBackToAccounts = { returnToHome() },
@@ -958,7 +1115,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.4.0-bos"
+        }.getOrNull() ?: "1.4.1-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -1033,7 +1190,19 @@ class MainActivity : ComponentActivity() {
                     card.site.ifBlank { "(tidak terbaca)" } +
                     ", pilihan " + card.buttonLabels.keys
                         .joinToString("/") { it.name }
-            }
+            },
+            verdictLine = BossObserverLogic.verdictReportLine(
+                verdict = lastBossQcVerdict,
+                reason = lastBossVerdictReason,
+                totalPending = bossPendingTasks.size
+            ),
+            observerLine = BossObserverLogic.observerReportLine(
+                active = bossObserverActive,
+                bossWarm = accounts.firstOrNull { it.isBoss }
+                    ?.id in webViewManager.warmAccountIds,
+                backgroundWatch = bossBackgroundWatchActive,
+                generating = bossObserverGenerating
+            )
         )
         val clipboard = getSystemService(
             Context.CLIPBOARD_SERVICE
@@ -1056,6 +1225,12 @@ class MainActivity : ComponentActivity() {
         activityResumed = true
         isAppForeground = true
         webViewManager.appForeground = true
+        // 1.4.1: background Boss watch ends on return; the
+        // always-on observer catches up from the page
+        // snapshot (a reply that landed while rested still
+        // queues, dedupe permitting).
+        bossBackgroundWatchActive = false
+        ensureBossObserver(wake = true)
         val currentId = activeAccountId
         if (currentId != null) {
             if (sessionStartElapsedMs == 0L) {
@@ -1084,6 +1259,29 @@ class MainActivity : ComponentActivity() {
             // pauses everything then. Non-driven WebViews pause.
             logCourierEvent("BACKGROUND_CONTINUE fgs=" +
                 CourierForegroundService.isRunning)
+            syncForegroundService()
+            webViewManager.pauseOtherWebViews()
+            super.onPause()
+            return
+        }
+        // 1.4.1: Boss warm -> bounded background watch
+        // under the FGS, so a manual command's reply still
+        // queues while Ambri is on his main screen / another
+        // app. The observer loop rests everything itself
+        // after BACKGROUND_WATCH_CAP_MS. Logical foreground
+        // stays off; only the observed Boss page may wake.
+        val boss = accounts.firstOrNull { it.isBoss }
+        if (boss != null &&
+            boss.id in webViewManager.warmAccountIds
+        ) {
+            bossBackgroundWatchActive = true
+            bossBackgroundSinceMs =
+                SystemClock.elapsedRealtime()
+            isAppForeground = false
+            webViewManager.appForeground = false
+            webViewManager.bossObserverAccountId = boss.id
+            ensureBossObserver(wake = true)
+            logCourierEvent("BOSS_BG_WATCH_START")
             syncForegroundService()
             webViewManager.pauseOtherWebViews()
             super.onPause()
@@ -1362,6 +1560,10 @@ class MainActivity : ComponentActivity() {
         clearlyFailedOverride: Boolean? = null
     ) {
         if (bossReplyWatchActive) return
+        // 1.4.1: the always-on observer owns the Boss page;
+        // this rest only pauses workers (pauseAll skips the
+        // observed Boss and global timers under it).
+        ensureBossObserver()
         // 1.3.8: run ended while physically backgrounded (virtual
         // display): rest now instead of keeping timers awake.
         if (!activityResumed && !courierWorkActive()) {
@@ -1724,13 +1926,21 @@ class MainActivity : ComponentActivity() {
             return
         }
         val boss = accounts.firstOrNull { it.isBoss } ?: return
+        // QC3 M-2: capture the park-time baseline BEFORE
+        // startBossReplyWatch clears the parked watch
+        // (and its baseline fields with it).
+        val resumeBaseline = BossObserverLogic.watchBaseline(
+            pendingCount = pendingBossWatchBasePending,
+            verdictAtMs = pendingBossWatchBaseVerdictAtMs
+        )
         startBossReplyWatch(
             boss = boss,
             qcPhase = pendingQc,
             initialPercent = if (pendingQc) 95 else 30,
             initialMessage = "Melanjutkan pemantauan " +
                 "balasan Gemini dari beranda.",
-            resumeEvidence = true
+            resumeEvidence = true,
+            resumeBaseline = resumeBaseline
         )
     }
 
@@ -1739,7 +1949,11 @@ class MainActivity : ComponentActivity() {
         qcPhase: Boolean,
         initialPercent: Int,
         initialMessage: String,
-        resumeEvidence: Boolean = false
+        resumeEvidence: Boolean = false,
+        // QC3 M-2: park-time baseline for resume
+        // fast-settle; null on a fresh watch.
+        resumeBaseline: BossObserverLogic.WatchBaseline? =
+            null
     ) {
         if (activityDestroyed) return
         bossReplyWatchJob?.cancel()
@@ -1751,24 +1965,22 @@ class MainActivity : ComponentActivity() {
         homeRestJob?.cancel()
         updateDrivenAccountIds(setOf(boss.id))
         setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
-        // On resume, queue/verdict that landed before the
-        // interruption is evidence, not baseline.
-        val baselinePending = if (resumeEvidence &&
-            bossPendingTasks.isNotEmpty()
-        ) {
-            0
-        } else {
-            bossPendingTasks.size
-        }
-        val baselineVerdictAt = if (resumeEvidence &&
-            lastBossQcVerdict != null
-        ) {
-            0L
-        } else {
-            lastBossQcVerdictAtMs
-        }
+        // QC1-6: baseline is the queue/verdict state at
+        // watch start, fresh or resumed — never zeroed.
+        // Queue/verdict that landed before an interruption
+        // is already on home; zeroing made it settle as a
+        // fresh 40% / fresh verdict. The resumed watch
+        // settles only on evidence after this baseline, or
+        // ends honestly naming the total queue.
+        val watchBaseline = BossObserverLogic.watchBaseline(
+            pendingCount = bossPendingTasks.size,
+            verdictAtMs = lastBossQcVerdictAtMs
+        )
+        val baselinePending = watchBaseline.pendingCount
         logCourierEvent(
-            "WATCH_START qc=$qcPhase pending=$baselinePending"
+            "WATCH_START qc=$qcPhase " +
+                "pending=$baselinePending " +
+                "resume=$resumeEvidence"
         )
         updateCourierUiState(
             stage = CourierStage.WAITING_BOSS_REPLY,
@@ -1872,10 +2084,15 @@ class MainActivity : ComponentActivity() {
                 DoorKnockLogic.bossEvidenceLanded(
                     qcPhase = qcPhase,
                     verdictFresh = qcPhase &&
-                        lastBossQcVerdictAtMs >
-                        baselineVerdictAt,
-                    newPending = (bossPendingTasks.size -
-                        baselinePending).coerceAtLeast(0)
+                        BossObserverLogic.verdictFreshSince(
+                            watchBaseline,
+                            lastBossQcVerdictAtMs
+                        ),
+                    newPending = BossObserverLogic
+                        .freshPendingSince(
+                            watchBaseline,
+                            bossPendingTasks.size
+                        )
                 )
             fun noteBossConfirmFailure(source: String) {
                 // QC4 minor: never count a confirm failure
@@ -1927,6 +2144,7 @@ class MainActivity : ComponentActivity() {
                 logCourierEvent(
                     "WATCH_KNOCK_INSTALL $installResult"
                 )
+                var initialGenerating: Boolean? = null
                 doorKnockSnapshotSuspend(
                     boss.id, isBoss = true,
                     token = knockToken, probe = ""
@@ -1936,13 +2154,85 @@ class MainActivity : ComponentActivity() {
                         snapshot,
                         replyChanged = false
                     )
+                    initialGenerating = event.generating
                     knockState = DoorKnockLogic.onEvent(
                         knockState, event,
                         SystemClock.elapsedRealtime()
                     )
                     logDoorKnock(boss.label, event, knockState)
                 }
-                while (SystemClock.elapsedRealtime() -
+                // 1.4.1: seed the reply baseline NOW, before
+                // any knock can claim a change. Live 1.4.0
+                // settled "selesai, belum ada TUGAS" at 12s:
+                // an early REPLY_CHANGED/STABLE knock on the
+                // old/partial reply granted full credit with
+                // no baseline to compare against.
+                readReplyOrNullSuspend(
+                    boss.id, isBoss = true, timeoutMs = 2_000L
+                )?.let { baselineText ->
+                    val hash = BossCourier.replyFingerprint(
+                        baselineText.length.toString() + ":" +
+                            baselineText.takeLast(2_000)
+                    )
+                    baselineReplyHash = hash
+                    lastReplyHash = hash
+                }
+                // QC2 minor + QC3 M-2: resumed watch whose
+                // queue/verdict CHANGED from the park-time
+                // baseline during the interruption settles
+                // NOW, honestly naming that evidence —
+                // never stuck for the 120s no-reply bound.
+                // A leftover queue / old verdict that
+                // already existed at park time does NOT
+                // settle: the watch keeps watching for the
+                // genuinely new reply. No baseline supplied
+                // (should not happen on resume) falls back
+                // to the watch-start baseline, which can
+                // never fast-settle. Still generating =
+                // keep watching instead.
+                val resumeMessage = BossObserverLogic
+                    .resumePreExistingSettleMessage(
+                        resumeEvidence = resumeEvidence,
+                        qcPhase = qcPhase,
+                        pendingCount =
+                            bossPendingTasks.size,
+                        verdict = lastBossQcVerdict,
+                        baseline = resumeBaseline
+                            ?: watchBaseline,
+                        verdictAtMs = lastBossQcVerdictAtMs
+                    )
+                if (resumeMessage != null &&
+                    initialGenerating != true
+                ) {
+                    logCourierEvent(
+                        "WATCH_RESUME_PREEXISTING qc=" +
+                            "$qcPhase pending=" +
+                            bossPendingTasks.size +
+                            " basePending=" +
+                            (resumeBaseline?.pendingCount
+                                ?: -1)
+                    )
+                    setWorkStatus(
+                        boss.id, ProfileWorkStatus.DONE
+                    )
+                    updateCourierUiState(
+                        stage = if (
+                            bossPendingTasks.isNotEmpty()
+                        ) {
+                            CourierStage.QUEUE_READY
+                        } else {
+                            CourierStage.BOSS_REPLY_DONE
+                        },
+                        message = resumeMessage,
+                        activeAccount = boss,
+                        running = false,
+                        progressPercentOverride =
+                            if (qcPhase) 95 else 40
+                    )
+                    finished = true
+                }
+                while (!finished &&
+                    SystemClock.elapsedRealtime() -
                     watchStartMs - awayPausedMs <
                     DoorKnockLogic.BOSS_HARD_LIMIT_MS
                 ) {
@@ -1954,7 +2244,7 @@ class MainActivity : ComponentActivity() {
                         activeAccountId != boss.id
                     ) {
                         if (awayPausedMs >= 1_800_000L) {
-                            pendingBossWatchQc = qcPhase
+                            parkPendingBossWatch(qcPhase)
                             // Honest bound: away pause can
                             // extend the 20m hard cap by at
                             // most +30m, then the watch is
@@ -2113,10 +2403,16 @@ class MainActivity : ComponentActivity() {
                                 lastReplyHash = hash
                             } else if (hash == lastReplyHash) {
                                 // 45s unchanged is stronger
-                                // than the old 3x2s polls.
-                                stableReplyPolls = maxOf(
-                                    stableReplyPolls, 3
-                                )
+                                // than the old 3x2s polls —
+                                // but only as settlement
+                                // credit when it is a NEW
+                                // reply vs baseline (1.4.1).
+                                if (hash != baselineReplyHash) {
+                                    replyChanged = true
+                                    stableReplyPolls = maxOf(
+                                        stableReplyPolls, 3
+                                    )
+                                }
                             } else {
                                 watchdogHashChanged = true
                                 lastReplyHash = hash
@@ -2202,7 +2498,12 @@ class MainActivity : ComponentActivity() {
                         when (knockEvent.kind) {
                             DoorKnockLogic.KnockKind
                                 .REPLY_CHANGED -> {
-                                replyChanged = true
+                                // 1.4.1: a knock alone is not
+                                // proof of a NEW reply (old
+                                // reply re-render knocks too).
+                                // replyChanged is set only by
+                                // hash-vs-baseline confirms
+                                // (stable knock / watchdog).
                                 stableReplyPolls = 0
                                 if (generating == true) {
                                     notGeneratingPolls = 0
@@ -2245,15 +2546,6 @@ class MainActivity : ComponentActivity() {
                                         knockEvent.generating ==
                                             false
                                 if (confirmed) {
-                                    stableReplyPolls = maxOf(
-                                        stableReplyPolls, 3
-                                    )
-                                    notGeneratingPolls = maxOf(
-                                        notGeneratingPolls, 2
-                                    )
-                                    unknownSinceMs = 0L
-                                    bossConfirmFailures = 0
-                                    bossConfirmFailFirstAtMs = 0L
                                     val hash = BossCourier
                                         .replyFingerprint(
                                             replyText!!.length
@@ -2268,6 +2560,12 @@ class MainActivity : ComponentActivity() {
                                     // baseline without claiming
                                     // change (queue/verdict
                                     // evidence still settles).
+                                    // 1.4.1: stable/not-generating
+                                    // credit ONLY for a changed
+                                    // reply — the old reply
+                                    // sitting stable while Gemini
+                                    // thinks must never settle
+                                    // the watch as "finished".
                                     if (baselineReplyHash ==
                                         null
                                     ) {
@@ -2276,7 +2574,18 @@ class MainActivity : ComponentActivity() {
                                         baselineReplyHash
                                     ) {
                                         replyChanged = true
+                                        stableReplyPolls = maxOf(
+                                            stableReplyPolls, 3
+                                        )
+                                        notGeneratingPolls =
+                                            maxOf(
+                                                notGeneratingPolls,
+                                                2
+                                            )
                                     }
+                                    unknownSinceMs = 0L
+                                    bossConfirmFailures = 0
+                                    bossConfirmFailFirstAtMs = 0L
                                     lastReplyHash = hash
                                 } else {
                                     // QC2 minor + QC3 Minor2:
@@ -2306,10 +2615,16 @@ class MainActivity : ComponentActivity() {
                     // QC1 minor: queue can shrink during
                     // the watch; a negative delta is not
                     // fresh work.
-                    val newPending = (bossPendingTasks.size -
-                        baselinePending).coerceAtLeast(0)
+                    val newPending = BossObserverLogic
+                        .freshPendingSince(
+                            watchBaseline,
+                            bossPendingTasks.size
+                        )
                     val verdictFresh = qcPhase &&
-                        lastBossQcVerdictAtMs > baselineVerdictAt
+                        BossObserverLogic.verdictFreshSince(
+                            watchBaseline,
+                            lastBossQcVerdictAtMs
+                        )
                     // QC phase: verdict outranks queue, progress
                     // stays 95 (revision queue) or 100 (LOLOS).
                     if (verdictFresh &&
@@ -2337,6 +2652,20 @@ class MainActivity : ComponentActivity() {
                                 activeAccount = boss,
                                 running = false,
                                 progressPercentOverride = 100
+                            )
+                            "DITAHAN" -> updateCourierUiState(
+                                stage = CourierStage
+                                    .BOSS_REPLY_DONE,
+                                message = BossObserverLogic
+                                    .ditahanPanelMessage(
+                                        lastBossVerdictReason,
+                                        bossPendingTasks.size
+                                    ),
+                                activeAccount = boss,
+                                running = false,
+                                progressPercentOverride = 95,
+                                progressLabelOverride =
+                                    "QC Gemini: DITAHAN"
                             )
                             else -> updateCourierUiState(
                                 stage = if (newPending > 0) {
@@ -2507,15 +2836,25 @@ class MainActivity : ComponentActivity() {
                     }
                     val elapsed = SystemClock.elapsedRealtime() -
                         watchStartMs - awayPausedMs
-                    val settledNoQueue =
-                        replySettled(verdictFresh, newPending) ||
-                        // No reply change at all for 90s with
-                        // generating clearly false: nothing is
-                        // coming; end honestly instead of
-                        // heating the phone for 10 minutes.
-                        (!replyChanged &&
-                            notGeneratingPolls >= 2 &&
-                            elapsed >= 90_000L)
+                    // 1.4.1: never declare "finished, no
+                    // TUGAS" before the reply is proven
+                    // changed-vs-baseline + stable + not
+                    // generating for a minimum watch age
+                    // (live premature settle at 12s ended
+                    // the watch and the queue only appeared
+                    // after opening the Boss profile).
+                    val settledNoQueue = CourierLogic
+                        .bossWatchNoQueueSettled(
+                            elapsedMs = elapsed,
+                            replyChangedFromBaseline =
+                                replyChanged,
+                            stableReplyPolls =
+                                stableReplyPolls,
+                            notGeneratingPolls =
+                                notGeneratingPolls,
+                            verdictFresh = verdictFresh,
+                            newPending = newPending
+                        )
                     if (settledNoQueue &&
                         bossPendingTasks.size <= baselinePending &&
                         !verdictFresh
@@ -2527,7 +2866,8 @@ class MainActivity : ComponentActivity() {
                             stage = CourierStage.BOSS_REPLY_DONE,
                             message = if (qcPhase) {
                                 "Balasan QC Gemini selesai, " +
-                                    "tapi verdict LOLOS/REVISI " +
+                                    "tapi verdict " +
+                                    "LOLOS/REVISI/DITAHAN " +
                                     "tidak terdeteksi otomatis. " +
                                     "Cek chat Gemini."
                             } else if (!replyChanged) {
@@ -2849,6 +3189,8 @@ class MainActivity : ComponentActivity() {
             }
             if (status == ProfileWorkStatus.WORKING &&
                 !courierRunning && !bossInstructionInFlight && !bossReplyWatchActive &&
+                !(account.isBoss &&
+                    bossObserverGenerating == true) &&
                 !approvalCards.containsKey(account.id)
             ) {
                 setWorkStatus(
@@ -3300,6 +3642,9 @@ class MainActivity : ComponentActivity() {
             SystemClock.elapsedRealtime() - it < 600_000L
         } == true
         activeAccountId = null
+        // 1.4.1: returning home never freezes the Boss
+        // observer — a manual reply still queues here.
+        ensureBossObserver(wake = true)
         if (finishedRecently) {
             // Gemini may still be writing its reply; rest after
             // it finishes generating instead of freezing it now.
@@ -3338,6 +3683,508 @@ class MainActivity : ComponentActivity() {
      * opens: they must NOT inflate openCount / daily opens (those
      * count Ambri's own opens, not the courier moving between chats).
      */
+    /**
+     * 1.4.1-bos — always-on Boss reply observer.
+     *
+     * While the Boss profile is warm this loop (Boss only,
+     * debounced) keeps the Boss page awake, pokes/
+     * reinstalls the page observer, and reads a reply
+     * snapshot. A stable snapshot feeds the same handler
+     * as the page emit, so a command Ambri typed by hand
+     * in the Gemini chat queues on home exactly like a
+     * template/instruction reply — no reopening the profile.
+     * Streaming/partial text never feeds (QC1-2 feed gate:
+     * never while generating is detected except a 5-minute
+     * stable task/verdict, longer stable window for
+     * task/verdict than casual text); old/cleared replies
+     * at app start are stopped by the handler's
+     * processed-hash + dismissed-fingerprint dedupe.
+     * Manual evidence is bound to the pre-generating
+     * baseline and expires (QC1-1). Background: bounded
+     * FGS watch, then everything rests; resume catches up
+     * from the snapshot. Foreground heat (QC1-5): the tick
+     * backs off while stable and the observer rests after
+     * 10 idle minutes at home — Boss page + global timers
+     * pause and the alpha-0 host leaves — while resume /
+     * Boss open / return home re-ensure it, so manual
+     * scope is preserved.
+     */
+    private fun ensureBossObserver(wake: Boolean = false) {
+        if (activityDestroyed) return
+        val boss = accounts.firstOrNull { it.isBoss } ?: return
+        if (boss.id !in webViewManager.warmAccountIds) return
+        webViewManager.bossObserverAccountId = boss.id
+        if (bossObserverJob?.isActive == true) {
+            bossObserverActive = true
+            if (wake) bossObserverWake.trySend(Unit)
+            return
+        }
+        bossObserverActive = true
+        logCourierEvent("BOSS_OBSERVER_START")
+        bossObserverJob = lifecycleScope.launch {
+            var lastHash = ""
+            var hashStableSinceMs =
+                SystemClock.elapsedRealtime()
+            var lastActivityMs = hashStableSinceMs
+            // Last snapshot seen while NOT generating: the
+            // honest pre-send baseline for bound evidence.
+            var lastIdleIdentity = ""
+            var lastIdleCount = -1
+            var lastIdleHash = ""
+            var baselineStableTicks = 0
+            try {
+                while (isActive && !activityDestroyed) {
+                    val currentBoss = accounts
+                        .firstOrNull { it.isBoss }
+                    if (currentBoss == null ||
+                        currentBoss.id !in
+                        webViewManager.warmAccountIds
+                    ) {
+                        break
+                    }
+                    if (!activityResumed) {
+                        val bgElapsed =
+                            SystemClock.elapsedRealtime() -
+                                bossBackgroundSinceMs
+                        if (!bossBackgroundWatchActive ||
+                            !BossObserverLogic
+                                .backgroundWatchMayContinue(
+                                    bgElapsed
+                                )
+                        ) {
+                            // Long background: rest for
+                            // real. Resume re-ensures the
+                            // observer and catches up.
+                            logCourierEvent(
+                                "BOSS_BG_WATCH_REST"
+                            )
+                            bossBackgroundWatchActive = false
+                            webViewManager.restBossObserver()
+                            syncForegroundService()
+                            break
+                        }
+                    }
+                    var tickActive = courierRunning ||
+                        bossInstructionInFlight ||
+                        bossReplyWatchActive ||
+                        bossBackgroundWatchActive ||
+                        activeAccountId != null
+                    var generatingNow: Boolean? = null
+                    var snapshotUnknown = false
+                    // Courier/instruction drive their own
+                    // stages; the observer only needs to
+                    // watch when nobody else owns the Boss
+                    // reply (watch phase included: feeding
+                    // there helps the queue land at 40%).
+                    if (!courierRunning &&
+                        !bossInstructionInFlight
+                    ) {
+                        registerAccountCallbacks(currentBoss)
+                        webViewManager.bossObserverAccountId =
+                            currentBoss.id
+                        webViewManager.pokeBossObserver(
+                            currentBoss.id
+                        )
+                        val snapshot =
+                            bossReplySnapshotSuspend(
+                                currentBoss.id
+                            )
+                        if (snapshot == null ||
+                            snapshot.optInt("hostOk", 0) != 1 ||
+                            snapshot.optInt(
+                                "suppressed", 0
+                            ) != 0
+                        ) {
+                            // QC2 M4: suppressed/unknown/
+                            // unreadable snapshot is
+                            // ACTIVITY, never idle proof.
+                            // The old loop let the idle
+                            // clock run through these and
+                            // rested the Boss page after
+                            // 10m mid-manual-generation.
+                            snapshotUnknown = true
+                            tickActive = true
+                            lastActivityMs =
+                                SystemClock
+                                    .elapsedRealtime()
+                            bossObserverGenerating = null
+                        } else {
+                            val nowMs =
+                                SystemClock.elapsedRealtime()
+                            val text = BossCourier
+                                .canonicalReplyText(
+                                    snapshot.optString("text")
+                                )
+                            val identity = snapshot
+                                .optString("identity")
+                            val count = snapshot
+                                .optInt("count", 0)
+                            val generating = when (
+                                snapshot.optInt(
+                                    "generating", -1
+                                )
+                            ) {
+                                1 -> true
+                                0 -> false
+                                else -> null
+                            }
+                            bossObserverGenerating =
+                                generating
+                            generatingNow = generating
+                            if (BossObserverLogic
+                                    .snapshotCountsAsActivity(
+                                        snapshotReadable =
+                                            true,
+                                        suppressed = false,
+                                        generating =
+                                            generating
+                                    )
+                            ) {
+                                // QC2 M4: unknown probe
+                                // is activity, no rest.
+                                snapshotUnknown = true
+                                tickActive = true
+                                lastActivityMs = nowMs
+                            }
+                            // Same hash format as the page
+                            // evidence baseline (dkTextHash
+                            // == DoorKnockLogic.replyHash).
+                            val hash = if (text.isBlank()) {
+                                ""
+                            } else {
+                                DoorKnockLogic.replyHash(text)
+                            }
+                            if (hash != lastHash) {
+                                lastHash = hash
+                                hashStableSinceMs = nowMs
+                                lastActivityMs = nowMs
+                                baselineStableTicks = 0
+                            }
+                            // Adopt the page-side bound
+                            // evidence when native has none
+                            // live: its baseline was captured
+                            // at the first generating mutation,
+                            // earlier than this tick.
+                            val nativeEvidence =
+                                bossManualEvidence
+                            val pageBaselineIsCurrent =
+                                snapshot.optString(
+                                    "evidenceHash"
+                                ) == hash &&
+                                    snapshot.optInt(
+                                        "evidenceCount", -1
+                                    ) == count
+                            // QC2 M1: never re-adopt a
+                            // baseline already consumed/
+                            // cleared native-side.
+                            val pageBaselineKey =
+                                BossObserverLogic
+                                    .evidenceBaselineKey(
+                                        snapshot.optString(
+                                            "evidenceIdentity"
+                                        ),
+                                        snapshot.optInt(
+                                            "evidenceCount", -1
+                                        ),
+                                        snapshot.optString(
+                                            "evidenceHash"
+                                        )
+                                    )
+                            if ((nativeEvidence == null ||
+                                    nativeEvidence
+                                        .isExpired(nowMs)) &&
+                                !pageBaselineIsCurrent &&
+                                pageBaselineKey !in
+                                bossEvidenceConsumedBaselines &&
+                                snapshot.optInt(
+                                    "evidenceLive", 0
+                                ) == 1
+                            ) {
+                                val expiresInMs = snapshot
+                                    .optLong(
+                                        "evidenceExpiresInMs",
+                                        0L
+                                    )
+                                // QC2 minor: bridge TTL
+                                // from the page's last-
+                                // generating age, not
+                                // from now (which would
+                                // extend the TTL).
+                                val generatingAgeMs =
+                                    snapshot.optLong(
+                                        "evidenceGenerating" +
+                                            "AgeMs", -1L
+                                    )
+                                val lastGenMs = when {
+                                    generatingAgeMs >= 0L ->
+                                        nowMs -
+                                            generatingAgeMs
+                                    else ->
+                                        BossObserverLogic
+                                            .bridgedLastGeneratingAtMs(
+                                                nowMs,
+                                                expiresInMs
+                                            )
+                                }
+                                if (lastGenMs != null) {
+                                    bossManualEvidence =
+                                        BossObserverLogic
+                                            .ManualEvidence(
+                                                baselineIdentity =
+                                                    snapshot
+                                                        .optString(
+                                                            "evidenceIdentity"
+                                                        ),
+                                                baselineCount =
+                                                    snapshot
+                                                        .optInt(
+                                                            "evidenceCount",
+                                                            -1
+                                                        ),
+                                                baselineTextHash =
+                                                    snapshot
+                                                        .optString(
+                                                            "evidenceHash"
+                                                        ),
+                                                armedAtMs =
+                                                    lastGenMs,
+                                                lastGeneratingAtMs =
+                                                    lastGenMs
+                                            )
+                                }
+                            }
+                            if (generating == true) {
+                                tickActive = true
+                                lastActivityMs = nowMs
+                                // QC1-1: arm bound to the
+                                // pre-generating baseline
+                                // (last idle snapshot), or
+                                // the current snapshot when
+                                // no idle baseline exists.
+                                // Refresh never re-bases.
+                                bossManualEvidence =
+                                    BossObserverLogic
+                                        .armManualEvidence(
+                                            existing =
+                                                bossManualEvidence,
+                                            baselineIdentity =
+                                                if (lastIdleHash
+                                                        .isNotBlank()
+                                                ) {
+                                                    lastIdleIdentity
+                                                } else {
+                                                    identity
+                                                },
+                                            baselineCount =
+                                                if (lastIdleHash
+                                                        .isNotBlank()
+                                                ) {
+                                                    lastIdleCount
+                                                } else {
+                                                    count
+                                                },
+                                            baselineTextHash =
+                                                lastIdleHash
+                                                    .ifBlank { hash },
+                                            nowMs = nowMs
+                                        )
+                                if (!bossReplyWatchActive) {
+                                    setWorkStatus(
+                                        currentBoss.id,
+                                        ProfileWorkStatus
+                                            .WORKING
+                                    )
+                                }
+                            } else if (generating == false) {
+                                lastIdleIdentity = identity
+                                lastIdleCount = count
+                                lastIdleHash = hash
+                                // Generation ended and the
+                                // latest reply is still the
+                                // evidence baseline: no new
+                                // reply was produced. Clear
+                                // after two stable ticks so
+                                // evidence cannot later bless
+                                // a lazy-load re-emit.
+                                if (BossObserverLogic
+                                        .isEvidenceBaselineReply(
+                                            bossManualEvidence,
+                                            identity,
+                                            count,
+                                            hash
+                                        )
+                                ) {
+                                    baselineStableTicks++
+                                    if (baselineStableTicks >= 2) {
+                                        consumeBossEvidence(
+                                            currentBoss.id
+                                        )
+                                        baselineStableTicks = 0
+                                        logCourierEvent(
+                                            "BOSS_EVIDENCE_" +
+                                                "CLEARED_BASELINE"
+                                        )
+                                    }
+                                } else {
+                                    baselineStableTicks = 0
+                                }
+                            }
+                            // QC1-1: expired evidence is
+                            // dropped, never sticky.
+                            val evidenceNow =
+                                bossManualEvidence
+                            if (evidenceNow != null &&
+                                evidenceNow.isExpired(nowMs)
+                            ) {
+                                consumeBossEvidence(
+                                    currentBoss.id
+                                )
+                                logCourierEvent(
+                                    "BOSS_EVIDENCE_EXPIRED"
+                                )
+                            }
+                            val hasTaskOrVerdict =
+                                text.isNotBlank() &&
+                                    (BossCourier.parseTasks(
+                                        text
+                                    ).isNotEmpty() ||
+                                        CourierLogic
+                                            .parseQcVerdict(
+                                                text
+                                            ) != null)
+                            // Fed key includes count +
+                            // identity: an identical manual
+                            // re-send (same text, new node)
+                            // must feed again; the handler
+                            // dedupe decides fresh vs old.
+                            val fedKey = hash + "@" + count +
+                                "@" + identity
+                            if (BossObserverLogic
+                                    .shouldFeedSnapshot(
+                                        replyTextBlank =
+                                            text.isBlank(),
+                                        alreadyFedHash =
+                                            hash.isNotBlank() &&
+                                                fedKey ==
+                                                bossObserverFedHash,
+                                        stableMs = nowMs -
+                                            hashStableSinceMs,
+                                        generating = generating,
+                                        hasTaskOrVerdict =
+                                            hasTaskOrVerdict
+                                    )
+                            ) {
+                                bossObserverFedHash = fedKey
+                                lastActivityMs = nowMs
+                                logCourierEvent(
+                                    "BOSS_OBSERVER_FEED " +
+                                        "count=" + count
+                                )
+                                webViewManager.deliverBossReply(
+                                    profileId = currentBoss.id,
+                                    fullText = text,
+                                    replyCount = count,
+                                    identityHash = identity,
+                                    evidence =
+                                        bossManualEvidence
+                                )
+                            }
+                            if (generating == false &&
+                                !bossReplyWatchActive &&
+                                profileWorkStatus[
+                                    currentBoss.id
+                                ] == ProfileWorkStatus.WORKING
+                            ) {
+                                setWorkStatus(
+                                    currentBoss.id,
+                                    if (finishedRecently(
+                                            currentBoss.id
+                                        )
+                                    ) {
+                                        ProfileWorkStatus.DONE
+                                    } else {
+                                        ProfileWorkStatus.IDLE
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        lastActivityMs =
+                            SystemClock.elapsedRealtime()
+                    }
+                    val idleStableMs =
+                        SystemClock.elapsedRealtime() -
+                            lastActivityMs
+                    // QC1-5 foreground idle rest: only at
+                    // home, nothing active, page stable for
+                    // the full bound. Resume / Boss open /
+                    // return home re-ensure + wake.
+                    if (BossObserverLogic
+                            .shouldRestForegroundIdle(
+                                stableMs = idleStableMs,
+                                active = tickActive,
+                                bossOnScreen =
+                                    activeAccountId ==
+                                        currentBoss.id,
+                                activityResumed =
+                                    activityResumed
+                            )
+                    ) {
+                        logCourierEvent(
+                            "BOSS_OBSERVER_IDLE_REST"
+                        )
+                        webViewManager.restBossObserver()
+                        break
+                    }
+                    // Backoff also while Ambri sits in a
+                    // worker profile (rest still only at
+                    // home: pauseAll must never pause the
+                    // visible page).
+                    val delayActive = courierRunning ||
+                        bossInstructionInFlight ||
+                        bossReplyWatchActive ||
+                        bossBackgroundWatchActive ||
+                        generatingNow == true ||
+                        snapshotUnknown ||
+                        activeAccountId == currentBoss.id
+                    withTimeoutOrNull(
+                        BossObserverLogic.observerTickMs(
+                            stableMs = idleStableMs,
+                            active = delayActive
+                        )
+                    ) {
+                        bossObserverWake.receive()
+                    }
+                }
+            } finally {
+                bossObserverActive = false
+                bossObserverGenerating = null
+                if (!activityResumed &&
+                    bossBackgroundWatchActive
+                ) {
+                    bossBackgroundWatchActive = false
+                    syncForegroundService()
+                }
+            }
+        }
+    }
+
+    private suspend fun bossReplySnapshotSuspend(
+        profileId: String
+    ): JSONObject? {
+        val jsonText = withTimeoutOrNull(3_000L) {
+            suspendCancellableCoroutine<String> { cont ->
+                webViewManager.bossReplySnapshot(
+                    profileId
+                ) { json ->
+                    if (cont.isActive) cont.resume(json)
+                }
+            }
+        } ?: return null
+        if (jsonText.isBlank()) return null
+        return runCatching { JSONObject(jsonText) }.getOrNull()
+    }
+
     private fun registerAccountCallbacks(account: MuseAccount) {
         // 1.4.0-bos: route door knocks to the active
         // wait/watch for this profile (token-checked
@@ -3409,8 +4256,20 @@ class MainActivity : ComponentActivity() {
             onScheduledTasksUpdated = { tasks ->
                 updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
             },
-            onBossReplyFull = { fullText, replyCount,
-                    identityHash ->
+            onBossReplyFull = { rawFullText, replyCount,
+                    identityHash, pageEvidence ->
+                // QC1-3: one canonical text for dedupe,
+                // classify, parse and panel, whichever
+                // path delivered the reply.
+                val fullText = BossCourier
+                    .canonicalReplyText(rawFullText)
+                // 1.4.1 panel outcome tracking for replies
+                // that land outside a watch/courier (manual
+                // command): queue/verdict/DITAHAN must show
+                // on home by themselves.
+                var panelFreshQueued = 0
+                var panelVerdict: String? = null
+                var panelParsedCount = 0
                 // Tahap 2 — Boss only. Accumulate the
                 // TUGAS lines in the reply; never
                 // replace the pending list (a casual
@@ -3425,6 +4284,63 @@ class MainActivity : ComponentActivity() {
                     val replyKey = BossCourier.replyFingerprint(
                         fullText, replyCount
                     ) + "@" + identityHash
+                    // QC1-1: bound evidence (page or native)
+                    // counts only for a reply provably after
+                    // its baseline and before expiry. The
+                    // old reply re-emitting during a long
+                    // generating phase never spends it; a
+                    // duplicate key for the reply it belongs
+                    // to consumes it instead of leaving it
+                    // sticky for a later lazy-load re-emit.
+                    val evidenceNowMs =
+                        SystemClock.elapsedRealtime()
+                    val evidenceTextHash =
+                        DoorKnockLogic.replyHash(fullText)
+                    // QC2 M1: a consumed/cleared baseline
+                    // never applies again, whichever copy
+                    // (page or native) resurfaces it.
+                    val livePageEvidence = pageEvidence
+                        ?.takeUnless {
+                            BossObserverLogic
+                                .isConsumedBaseline(
+                                    it,
+                                    bossEvidenceConsumedBaselines
+                                )
+                        }
+                    val liveNativeEvidence =
+                        bossManualEvidence?.takeUnless {
+                            BossObserverLogic
+                                .isConsumedBaseline(
+                                    it,
+                                    bossEvidenceConsumedBaselines
+                                )
+                        }
+                    val manualSendEvidence =
+                        BossObserverLogic
+                            .manualEvidenceApplies(
+                                livePageEvidence,
+                                identityHash,
+                                replyCount,
+                                evidenceTextHash,
+                                evidenceNowMs
+                            ) || BossObserverLogic
+                            .manualEvidenceApplies(
+                                liveNativeEvidence,
+                                identityHash,
+                                replyCount,
+                                evidenceTextHash,
+                                evidenceNowMs
+                            )
+                    if (replyKey == bossLastReplyKey &&
+                        manualSendEvidence
+                    ) {
+                        consumeBossEvidence(
+                            account.id, pageEvidence
+                        )
+                        logCourierEvent(
+                            "BOSS_EVIDENCE_CONSUMED_DUP"
+                        )
+                    }
                     if (replyKey != bossLastReplyKey) {
                         bossLastReplyKey = replyKey
                         // QC2-2: count-free text hash +
@@ -3456,8 +4372,21 @@ class MainActivity : ComponentActivity() {
                                 seen = seenBefore,
                                 replyCount = replyCount,
                                 sendSequence = bossSendSequence,
-                                identityHash = identityHash
+                                identityHash = identityHash,
+                                // QC1-1: bound manual-send
+                                // evidence only (checked
+                                // against its baseline above).
+                                sendEvidence =
+                                    manualSendEvidence
                             )
+                        if (manualSendEvidence) {
+                            consumeBossEvidence(
+                                account.id, pageEvidence
+                            )
+                            logCourierEvent(
+                                "BOSS_EVIDENCE_CONSUMED"
+                            )
+                        }
                         val isReemit = replyClass ==
                             DoorKnockLogic.BossReplyClass
                                 .REEMIT_OLD
@@ -3467,6 +4396,12 @@ class MainActivity : ComponentActivity() {
                                     lastBossQcVerdict = verdict
                                     lastBossQcVerdictAtMs =
                                         SystemClock.elapsedRealtime()
+                                    lastBossVerdictReason =
+                                        CourierLogic
+                                            .parseVerdictReason(
+                                                fullText, verdict
+                                            )
+                                    panelVerdict = verdict
                                     logCourierEvent(
                                         "QC_VERDICT $verdict"
                                     )
@@ -3535,7 +4470,10 @@ class MainActivity : ComponentActivity() {
                             )
                             if (merge.freshCount > 0) {
                                 bossPendingTasks = merge.pending
+                                panelFreshQueued =
+                                    merge.freshCount
                             }
+                            panelParsedCount = parsed.size
                             if (parsed.isNotEmpty()) {
                                 logCourierEvent(
                                     "QUEUE_MERGE fresh=" +
@@ -3607,6 +4545,133 @@ class MainActivity : ComponentActivity() {
                             lastVerdictReplySeen = updatedSeen
                         }
                         saveProcessedBossReplyTextHashes()
+                        // QC1 minor: a feed/emit that lands
+                        // queue/verdict evidence wakes the
+                        // Boss watch immediately, so the 40%
+                        // panel does not wait for the 45s
+                        // watchdog. ACTIVITY never resets the
+                        // silence clock; the watch re-checks
+                        // fresh pending/verdict itself.
+                        if (bossReplyWatchActive &&
+                            (panelFreshQueued > 0 ||
+                                panelVerdict != null)
+                        ) {
+                            doorKnockWake[account.id]
+                                ?.wake?.invoke(
+                                    DoorKnockLogic.KnockEvent(
+                                        kind = DoorKnockLogic
+                                            .KnockKind.ACTIVITY
+                                    )
+                                )
+                            logCourierEvent(
+                                "WATCH_WAKE_FEED fresh=" +
+                                    panelFreshQueued
+                            )
+                        }
+                        // 1.4.1: outside a watch/courier run
+                        // (manual command, observer catch-up)
+                        // the panel itself announces the
+                        // queue/verdict. Inside a watch the
+                        // watch loop panels it (40%/95%/100%
+                        // milestones stay honest there).
+                        if (!courierRunning &&
+                            !bossInstructionInFlight &&
+                            !bossReplyWatchActive &&
+                            (panelFreshQueued > 0 ||
+                                panelVerdict != null)
+                        ) {
+                            setWorkStatus(
+                                account.id,
+                                ProfileWorkStatus.DONE
+                            )
+                            when (panelVerdict) {
+                                "LOLOS" ->
+                                    updateCourierUiState(
+                                        stage = CourierStage
+                                            .COMPLETED,
+                                        message = "Gemini QC: " +
+                                            "LOLOS. Link MP4 " +
+                                            "ada di balasan " +
+                                            "Gemini." +
+                                            if (bossPendingTasks
+                                                    .isNotEmpty()
+                                            ) {
+                                                " Total antrean " +
+                                                    "${bossPendingTasks.size} " +
+                                                    "tugas lanjutan " +
+                                                    "di beranda."
+                                            } else {
+                                                ""
+                                            },
+                                        activeAccount = account,
+                                        running = false,
+                                        progressPercentOverride =
+                                            100
+                                    )
+                                "DITAHAN" ->
+                                    updateCourierUiState(
+                                        stage = CourierStage
+                                            .BOSS_REPLY_DONE,
+                                        message = BossObserverLogic
+                                            .ditahanPanelMessage(
+                                                lastBossVerdictReason,
+                                                bossPendingTasks.size
+                                            ),
+                                        activeAccount = account,
+                                        running = false,
+                                        progressPercentOverride =
+                                            95,
+                                        progressLabelOverride =
+                                            "QC Gemini: DITAHAN"
+                                    )
+                                "REVISI" ->
+                                    updateCourierUiState(
+                                        stage = if (
+                                            bossPendingTasks
+                                                .isNotEmpty()
+                                        ) {
+                                            CourierStage
+                                                .QUEUE_READY
+                                        } else {
+                                            CourierStage
+                                                .BOSS_REPLY_DONE
+                                        },
+                                        message = DoorKnockLogic
+                                            .queuePanelMessage(
+                                                freshCount =
+                                                    panelFreshQueued,
+                                                totalPending =
+                                                    bossPendingTasks
+                                                        .size,
+                                                revision = true
+                                            ),
+                                        activeAccount = account,
+                                        running = false,
+                                        progressPercentOverride =
+                                            95,
+                                        progressLabelOverride =
+                                            "QC Gemini: REVISI"
+                                    )
+                                else ->
+                                    updateCourierUiState(
+                                        stage = CourierStage
+                                            .QUEUE_READY,
+                                        message = DoorKnockLogic
+                                            .queuePanelMessage(
+                                                freshCount =
+                                                    panelFreshQueued,
+                                                totalPending =
+                                                    bossPendingTasks
+                                                        .size,
+                                                revision = false
+                                            ),
+                                        activeAccount = account,
+                                        running = false,
+                                        progressPercentOverride =
+                                            40
+                                    )
+                            }
+                        }
                     }
                 }
             }
@@ -3649,6 +4714,13 @@ class MainActivity : ComponentActivity() {
         // attach listener resumes it then.
         webViewManager.resumeActiveWebView(account.id)
         activeAccountId = account.id
+        if (account.isBoss) {
+            // 1.4.1: manual commands typed here are watched
+            // from the first second (warm check inside).
+            // QC1-5: opening Boss also ends any idle rest.
+            ensureBossObserver(wake = true)
+            webViewManager.pokeBossObserver(account.id)
+        }
         // 1.3.3-bos: NO auto preset instruction on Boss open. The
         // old auto-send filled the Gemini composer on every app
         // run (its sent-flag was memory-only) and the text often
@@ -3666,6 +4738,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun ensureDrivenWebView(account: MuseAccount) {
         registerAccountCallbacks(account)
+        if (account.isBoss) ensureBossObserver()
         if (account.id in webViewManager.warmAccountIds) {
             webViewManager.resumeCourierWebView(account.id)
             if (displacedAccountIds.remove(account.id)) {
@@ -4024,7 +5097,7 @@ class MainActivity : ComponentActivity() {
                 if ((promptDelivered || promptAmbiguous) &&
                     !courierRunning && !isAppForeground
                 ) {
-                    pendingBossWatchQc = false
+                    parkPendingBossWatch(qcPhase = false)
                     logCourierEvent("WATCH_PENDING_BACKGROUND")
                 }
                 if ((promptDelivered || promptAmbiguous) &&
@@ -4189,6 +5262,11 @@ class MainActivity : ComponentActivity() {
                         .put("targetLabel", result.task.targetLabel)
                         .put("resultText", result.resultText)
                         .put("delivered", result.delivered)
+                        .put(
+                            "ambiguousSend",
+                            result.ambiguousSend
+                        )
+                        .put("runId", result.runId)
                 )
             }
             val completedJson = JSONArray()
@@ -4227,7 +5305,11 @@ class MainActivity : ComponentActivity() {
                             targetLabel = item.optString("targetLabel")
                         ),
                         resultText = item.optString("resultText"),
-                        delivered = item.optBoolean("delivered", true)
+                        delivered = item.optBoolean("delivered", true),
+                        ambiguousSend = item.optBoolean(
+                            "ambiguousSend", false
+                        ),
+                        runId = item.optLong("runId", 0L)
                     )
                 }.filter { it.task.taskText.isNotBlank() }
             }
@@ -4269,6 +5351,13 @@ class MainActivity : ComponentActivity() {
         val saved = saveDismissedBossReplyFingerprints()
         bossPendingTasks = emptyList()
         bossPendingReplyFingerprints.clear()
+        // QC1-1 + QC2 M1: cleared queue kills any bound
+        // evidence native AND page-side, and remembers
+        // the baseline, so a lazy-load count rise cannot
+        // re-queue the cleared tasks.
+        consumeBossEvidence(
+            accounts.firstOrNull { it.isBoss }?.id
+        )
         Toast.makeText(
             this,
             if (saved) {
@@ -4313,6 +5402,11 @@ class MainActivity : ComponentActivity() {
         val saved = saveDismissedBossReplyFingerprints()
         bossCompletedTasks = emptyList()
         completedSourceFingerprints = emptyList()
+        // QC1-1 + QC2 M1: bound evidence dies with the
+        // clear, page copy included.
+        consumeBossEvidence(
+            accounts.firstOrNull { it.isBoss }?.id
+        )
         persistCourierMemory()
         logCourierEvent("CLEARED_COMPLETED n=$clearedCount")
         Toast.makeText(
@@ -4366,12 +5460,17 @@ class MainActivity : ComponentActivity() {
             ).show()
         }
         val allowedWorkerLabels = workers.take(2).map { it.label }
-        val tasksToRun: List<CourierTask> = if (rerunCompleted) {
+        val queuedTasks: List<CourierTask> = if (rerunCompleted) {
             (bossPendingTasks + bossCompletedTasks)
                 .distinctBy { BossCourier.taskKey(it) }
         } else {
             bossPendingTasks
         }
+        // QC1 minor: Muse 1 code task before the Muse 2
+        // render task in the same run, or the handoff can
+        // never happen. Other queues keep Gemini's order.
+        val tasksToRun = BossCourier
+            .orderTasksForHandoff(queuedTasks)
         if (tasksToRun.isEmpty() && stashedSummaryResults.isEmpty()) {
             Toast.makeText(
                 this,
@@ -4381,12 +5480,17 @@ class MainActivity : ComponentActivity() {
             return
         }
         courierRunning = true
+        // QC1-4: fresh run id; only results stamped with
+        // it may chain into a Muse 2 render task.
+        val runId = ++courierRunSequence
+        val handoffWarnings = mutableListOf<String>()
         resetCourierLog()
         beginForegroundRun()
         logCourierEvent(
             "COURIER_START rerun=$rerunCompleted " +
                 "tasks=${tasksToRun.size} " +
-                "stash=${stashedSummaryResults.size}"
+                "stash=${stashedSummaryResults.size} " +
+                "run=$runId"
         )
         courierCancelRequested = false
         courierInterruptedByBackground = false
@@ -4631,7 +5735,8 @@ class MainActivity : ComponentActivity() {
                             task = task,
                             resultText = reason,
                             delivered = false,
-                            deterministicFailure = worker == null
+                            deterministicFailure = worker == null,
+                            runId = runId
                         )
                         // Unknown worker: deterministic failure,
                         // cleared from pending and remembered in
@@ -4695,7 +5800,8 @@ class MainActivity : ComponentActivity() {
                         results += CourierResult(
                             task = task,
                             resultText = composerFailureFor(worker.id, worker.label, isBoss = false),
-                            delivered = false
+                            delivered = false,
+                            runId = runId
                         )
                         continue
                     }
@@ -4728,7 +5834,8 @@ class MainActivity : ComponentActivity() {
                         results += CourierResult(
                             task = task,
                             resultText = "WebView $evicted tidak lagi hangat — kurir dijeda.",
-                            delivered = false
+                            delivered = false,
+                            runId = runId
                         )
                         break
                     }
@@ -4760,6 +5867,43 @@ class MainActivity : ComponentActivity() {
                         break
                     }
                     setWorkStatus(worker.id, ProfileWorkStatus.WORKING)
+                    // 1.4.1 fair division, QC1-4: a
+                    // render-only Muse 2 task receives
+                    // Muse 1's complete code from THIS run
+                    // only (never stash/older project, never
+                    // Muse 2's own result, never an
+                    // ambiguous-send note). Truncation and
+                    // missing-code cases warn on the panel,
+                    // in the log and in the Gemini summary.
+                    val handoff = BossCourier.chainedHandoff(
+                        task, results,
+                        currentRunId = runId
+                    )
+                    val effectiveTaskText = handoff.text
+                    if (handoff.chained ||
+                        handoff.warning.isNotBlank()
+                    ) {
+                        logCourierEvent(
+                            "HANDOFF ${worker.label} " +
+                                handoff.reason +
+                                " chars=" +
+                                effectiveTaskText.length +
+                                " source=" +
+                                handoff.sourceChars +
+                                " included=" +
+                                handoff.includedChars +
+                                " truncated=" +
+                                handoff.truncated
+                        )
+                    }
+                    if (handoff.warning.isNotBlank()) {
+                        handoffWarnings += handoff.warning
+                        updateCourierTaskUi(
+                            taskIndex,
+                            CourierTaskStatus.RUNNING,
+                            detail = handoff.warning
+                        )
+                    }
                     // QC1 Blocker 2 recovery: an earlier run may
                     // have left THIS task typed-but-unsent in the
                     // composer (cancel during approval pause).
@@ -4769,7 +5913,7 @@ class MainActivity : ComponentActivity() {
                         worker.id, isBoss = false
                     )
                     val taskProbe = ApprovalLogic
-                        .normalizeComposerProbe(task.taskText)
+                        .normalizeComposerProbe(effectiveTaskText)
                     val composerHoldsTask = taskProbe.isNotEmpty() &&
                         ApprovalLogic.normalizeComposerProbe(
                             existingComposer.orEmpty()
@@ -4815,11 +5959,12 @@ class MainActivity : ComponentActivity() {
                     var sendResult = withContext(NonCancellable) {
                         if (composerHoldsTask) {
                             resumeTypedSend(
-                                worker, task.taskText, baselineReply
+                                worker, effectiveTaskText,
+                                baselineReply
                             )
                         } else {
                             sendPromptVerifiedSuspend(
-                                worker.id, task.taskText,
+                                worker.id, effectiveTaskText,
                                 isBoss = false,
                                 baselineReply = baselineReply
                             )
@@ -4846,7 +5991,7 @@ class MainActivity : ComponentActivity() {
                         ) {
                             sendResult = withContext(NonCancellable) {
                                 resumeTypedSend(
-                                    worker, task.taskText,
+                                    worker, effectiveTaskText,
                                     baselineReply
                                 )
                             }
@@ -4892,7 +6037,10 @@ class MainActivity : ComponentActivity() {
                                     "terputus ($sendResult) dan tugas " +
                                     "mungkin sudah terkirim. Cek chat " +
                                     "${worker.label} sebelum mengulang.",
-                                delivered = true
+                                delivered = true,
+                                // QC1-4: app note, never code.
+                                ambiguousSend = true,
+                                runId = runId
                             )
                             interrupted = true
                             lastCourierStopReason =
@@ -4935,7 +6083,8 @@ class MainActivity : ComponentActivity() {
                                 "Tidak bisa kirim ke ${worker.label} " +
                                     "($sendResult — selector UNVERIFIED-LIVE)."
                             },
-                            delivered = false
+                            delivered = false,
+                            runId = runId
                         )
                         continue
                     }
@@ -4954,7 +6103,9 @@ class MainActivity : ComponentActivity() {
                             resultText = "Tugas terkirim ke ${worker.label}, " +
                                 "lalu kurir dibatalkan sebelum balasan " +
                                 "ditunggu. Cek chat ${worker.label} untuk hasilnya.",
-                            delivered = true
+                            delivered = true,
+                            ambiguousSend = true,
+                            runId = runId
                         )
                         interrupted = true
                         break
@@ -4980,7 +6131,9 @@ class MainActivity : ComponentActivity() {
                         resultText = "Tugas terkirim ke ${worker.label}, " +
                             "lalu kurir terputus sebelum balasan " +
                             "ditunggu. Cek chat ${worker.label} untuk hasilnya.",
-                        delivered = true
+                        delivered = true,
+                        ambiguousSend = true,
+                        runId = runId
                     )
                     // M3-1: snapshot the renderer epoch at wait
                     // start (send already verified). ANY death
@@ -5093,7 +6246,12 @@ class MainActivity : ComponentActivity() {
                         // the task reached the worker, so it is
                         // delivered and never re-sent (duplicate).
                         delivered = reply.isNotBlank() || stillGenerating ||
-                            rendererDied || approvalCapExceeded
+                            rendererDied || approvalCapExceeded,
+                        // QC1-4: only a real worker reply may
+                        // chain as code; every note above is
+                        // ambiguous for handoff purposes.
+                        ambiguousSend = reply.isBlank(),
+                        runId = runId
                     )
                 }
             } catch (e: CancellationException) {
@@ -5210,7 +6368,10 @@ class MainActivity : ComponentActivity() {
                                     isAppForeground
                                 ) {
                                     var summary =
-                                        BossCourier.buildSummary(summaryResults)
+                                        BossCourier.buildSummary(
+                                            summaryResults,
+                                            handoffWarnings
+                                        )
                                     val composerBeforeSummary =
                                         readComposerTextSuspend(
                                             boss.id, isBoss = true
@@ -5247,7 +6408,10 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             oldSummaryDelivered = true
                                             summary = BossCourier
-                                                .buildSummary(results)
+                                                .buildSummary(
+                                                    results,
+                                                    handoffWarnings
+                                                )
                                         }
                                     }
                                     val bossBaseline =
@@ -5598,7 +6762,7 @@ class MainActivity : ComponentActivity() {
                             !courierCancelRequested &&
                             !isAppForeground
                         ) {
-                            pendingBossWatchQc = true
+                            parkPendingBossWatch(qcPhase = true)
                             logCourierEvent(
                                 "WATCH_PENDING_BACKGROUND qc=true"
                             )
@@ -6159,7 +7323,14 @@ class MainActivity : ComponentActivity() {
         withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 webViewManager.readLastReplyText(profileId, isBoss) { text ->
-                    if (cont.isActive) cont.resume(text)
+                    // QC1-3: canonical text on this path too
+                    // (mild: code indentation preserved).
+                    if (cont.isActive) {
+                        cont.resume(
+                            BossCourier
+                                .canonicalReplyText(text)
+                        )
+                    }
                 }
             }
         }
@@ -7229,6 +8400,8 @@ class MainActivity : ComponentActivity() {
         courierJob?.cancel()
         bossInstructionJob?.cancel()
         bossReplyWatchJob?.cancel()
+        bossObserverJob?.cancel()
+        bossBackgroundWatchActive = false
         CourierForegroundService.stop(this)
         foregroundServiceRunning = false
         foregroundServiceText = ""

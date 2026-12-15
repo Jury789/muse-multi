@@ -795,7 +795,16 @@ object DoorKnockLogic {
         seen: SeenBossReply?,
         replyCount: Int,
         sendSequence: Long,
-        identityHash: String = ""
+        identityHash: String = "",
+        // 1.4.1-bos: a send the app did not make itself —
+        // Ambri typed the command in the Gemini chat by
+        // hand and the observer saw Gemini generating (or
+        // the native loop saw it) before this reply. That
+        // is the manual equivalent of a sendSequence rise:
+        // without it, an identical manual re-send (same
+        // prompt hash, same TUGAS text, higher node count)
+        // classified REEMIT_OLD forever and never queued.
+        sendEvidence: Boolean = false
     ): BossReplyClass = when {
         seen == null -> BossReplyClass.NEW
         // Stable position identity: a different preceding
@@ -812,7 +821,8 @@ object DoorKnockLogic {
                 // new reply with identical text.
                 seen.maxReplyCount >= 0 &&
                     replyCount > seen.maxReplyCount &&
-                    sendSequence > seen.sendSequence ->
+                    (sendSequence > seen.sendSequence ||
+                        sendEvidence) ->
                     BossReplyClass.NEW_IDENTICAL
                 else -> BossReplyClass.REEMIT_OLD
             }
@@ -820,7 +830,8 @@ object DoorKnockLogic {
         // only with a new Boss send since it was seen.
         seen.maxReplyCount >= 0 &&
             replyCount > seen.maxReplyCount &&
-            sendSequence > seen.sendSequence ->
+            (sendSequence > seen.sendSequence ||
+                sendEvidence) ->
             BossReplyClass.NEW_IDENTICAL
         else -> BossReplyClass.REEMIT_OLD
     }

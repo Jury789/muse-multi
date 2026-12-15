@@ -98,9 +98,193 @@ object DoorKnockJs {
      * Major1/Minor3 fixes inside).
      */
     fun geminiObserverJs(): String =
-        GEMINI_OBSERVER_TEMPLATE.replace(
-            "__PROBE__", generatingProbeJs(isBoss = true)
-        )
+        GEMINI_OBSERVER_TEMPLATE
+            .replace(
+                "__PROBE__", generatingProbeJs(isBoss = true)
+            )
+            .replace("__CANONICAL__", CANONICAL_JS)
+
+    /**
+     * QC1-3: the ONE canonical reply-text extraction,
+     * shared by every JS path that reads a reply or a
+     * preceding user message (Gemini observer emit, Boss
+     * snapshot, door-knock snapshot, last-reply reads for
+     * Boss and workers). Layout-independent DOM walk:
+     * block elements become line breaks, script/style/
+     * button/aria-hidden/hidden/display:none subtrees are
+     * skipped, code indentation inside PRE is preserved.
+     * Attached (hosted, alpha 0), detached and on-screen
+     * pages therefore yield byte-identical text, hash and
+     * identity for the same reply — innerText vs
+     * textContent no longer splits de-duplication.
+     */
+    fun canonicalTextJs(): String = CANONICAL_JS
+
+    private val CANONICAL_JS = """
+        function dkCanonicalText(el){
+          if(!el)return '';
+          var out=[];
+          var last='';
+          function push(t){
+            if(!t)return;
+            out.push(t);
+            last=t;
+          }
+          function walk(node,inPre){
+            if(!node)return;
+            if(node.nodeType===3){
+              var v=node.nodeValue||'';
+              // QC2 M2: PRE newlines are sentinel-marked
+              // so the blank-run collapse below can never
+              // eat blank lines inside code.
+              if(inPre)v=v.split('\n').join('\uE000');
+              push(v);
+              return;
+            }
+            if(node.nodeType!==1)return;
+            var tag=(node.tagName||'').toUpperCase();
+            if(tag==='SCRIPT'||tag==='STYLE'||
+               tag==='NOSCRIPT'||tag==='SVG'||
+               tag==='BUTTON'||tag==='SELECT'||
+               tag==='TEXTAREA'||tag==='INPUT')return;
+            if(node.getAttribute){
+              if(node.getAttribute('aria-hidden')==='true'){
+                return;
+              }
+              if(node.hasAttribute&&
+                 node.hasAttribute('hidden'))return;
+              var st=node.getAttribute('style')||'';
+              if(/display\s*:\s*none/i.test(st)||
+                 /visibility\s*:\s*hidden/i.test(st)){
+                return;
+              }
+              // QC2 M2: common hidden utility classes.
+              // Exact class tokens only, so a class like
+              // "hidden md:block" still skips (narrow
+              // virtual display) while "unhidden" or
+              // "overflow-hidden" never match.
+              var cls=(node.getAttribute('class')||'')
+                .toLowerCase().split(/\s+/);
+              for(var ci=0;ci<cls.length;ci++){
+                if(cls[ci]==='hidden'||
+                   cls[ci]==='invisible'||
+                   cls[ci]==='sr-only'||
+                   cls[ci]==='visually-hidden')return;
+              }
+            }
+            if(tag==='BR'){push('\n');return;}
+            var pre=inPre||tag==='PRE';
+            var block=/^(P|DIV|LI|UL|OL|TR|TABLE|H1|H2|H3|H4|H5|H6|PRE|BLOCKQUOTE|SECTION|ARTICLE|HEADER|FOOTER|HR|MODEL-RESPONSE|MESSAGE-CONTENT|USER-QUERY)$/.test(tag);
+            if(block)push('\n');
+            // QC2 M2: table cells get a separator, or
+            // "720x1280" + "24fps" fuse into one token.
+            if((tag==='TD'||tag==='TH')&&last&&
+               last.slice(-1)!=='\n'&&
+               last.slice(-2)!=='| '){
+              push(' | ');
+            }
+            if(tag==='A'&&node.getAttribute){
+              // QC2 M2: keep the href. A link whose text
+              // is "Unduh MP4" used to lose the URL, and
+              // with it the result link Gemini/Ambri need.
+              var href=node.getAttribute('href')||'';
+              var saved=out;
+              var savedLast=last;
+              out=[];
+              last='';
+              var akids=node.childNodes||[];
+              for(var ai=0;ai<akids.length;ai++){
+                walk(akids[ai],pre);
+              }
+              var atext=out.join('');
+              out=saved;
+              last=savedLast;
+              push(atext);
+              if(/^https?:\/\//i.test(href)&&
+                 atext.trim()!==href&&
+                 atext.indexOf(href)<0){
+                push(atext.trim()?' ('+href+')':href);
+              }
+              return;
+            }
+            var kids=node.childNodes||[];
+            for(var i=0;i<kids.length;i++)walk(kids[i],pre);
+            if(block)push('\n');
+          }
+          walk(el,false);
+          var lines=out.join('')
+            .replace(/\u00a0/g,' ').split('\n');
+          for(var j=0;j<lines.length;j++){
+            lines[j]=lines[j].replace(/[ \t]+$/,'');
+          }
+          return lines.join('\n')
+            .replace(/\n{3,}/g,'\n\n')
+            .replace(/^\n+/,'').replace(/\n+$/,'')
+            .split('\uE000').join('\n');
+        }
+        function dkTextHash(t){
+          var sample=t.length>2304?
+            t.slice(0,256)+'\n'+t.slice(-2048):t;
+          var h=5381;
+          for(var i=0;i<sample.length;i++){
+            h=((h<<5)+h+sample.charCodeAt(i))>>>0;
+          }
+          return t.length+':'+h.toString(16);
+        }
+    """.trimIndent()
+
+    /**
+     * 1.4.1-bos always-on Boss observer: native snapshot of
+     * the latest Gemini reply (text + node count + preceding
+     * user identity + generating), read by the debounced
+     * native loop while the Boss profile is warm. This is
+     * the safety net when the page observer's emit dead-ends
+     * (busy-retry exhaustion, identity suppression, paused
+     * timers): the reply persists in the chat, so a stable
+     * snapshot feeds the same queue/verdict handler a manual
+     * command needs. hostOk=0 = wrong host, never an empty
+     * chat. Text/identity use the canonical extraction
+     * (QC1-3), identical attached or detached.
+     */
+    fun bossReplySnapshotJs(): String =
+        BOSS_SNAPSHOT_TEMPLATE
+            .replace(
+                "__PROBE__", generatingProbeJs(isBoss = true)
+            )
+            .replace("__CANONICAL__", CANONICAL_JS)
+
+    /**
+     * QC2 minor (heat): LIGHT poke only. The old poke
+     * re-sent the whole ~17k observer script every native
+     * tick even when the observer was alive. This returns
+     * "POKED" when a live observer took the poke, or
+     * "NEED_INSTALL" when the caller must send the full
+     * [geminiObserverJs] once (SPA swap / dead observer).
+     */
+    fun bossObserverPokeJs(): String =
+        "(function(){try{" +
+            "if(window.__geminiBossObserverInstalled&&" +
+            "window.__geminiBossObserver&&" +
+            "window.__geminiBossPoke){" +
+            "window.__geminiBossPoke();return 'POKED';}" +
+            "return 'NEED_INSTALL';" +
+            "}catch(e){return 'NEED_INSTALL';}})();"
+
+    /**
+     * QC2 M1: clear page-side bound evidence. Native
+     * consumption/clear used to null only the native copy;
+     * the page copy survived, was re-adopted by the next
+     * snapshot tick, and a lazy-load count rise re-queued
+     * a cleared reply. Small standalone script: works
+     * even when the observer itself is gone.
+     */
+    fun clearBossEvidenceJs(): String =
+        "(function(){try{" +
+            "if(window.__geminiBossClearEvidence){" +
+            "window.__geminiBossClearEvidence();}" +
+            "window.__geminiBossEvidence=null;" +
+            "return 'CLEARED';" +
+            "}catch(e){return 'ERROR';}})();"
 
     /** Remove only when [tokenJson] owns the observer. */
     fun removeJs(tokenJson: String): String =
@@ -334,6 +518,7 @@ object DoorKnockJs {
     private val SHARED_JS = """
         var dkToken=__TOKEN_JSON__;
         var dkProbe=(__PROBE_JSON__||'').replace(/\s+/g,' ').trim();
+        __CANONICAL__
         __PROBE__
         function dkReplyNodes(){
           if(!__HOST_GUARD__)return [];
@@ -357,8 +542,8 @@ object DoorKnockJs {
         function dkReplyText(){
           var nodes=dkReplyNodes();
           if(!nodes.length)return '';
-          var last=nodes[nodes.length-1];
-          return last&&last.innerText?last.innerText.trim():'';
+          // QC1-3: canonical extraction on every path.
+          return dkCanonicalText(nodes[nodes.length-1]);
         }
         function dkHash(t){
           var sample=t.length>2304?
@@ -372,8 +557,7 @@ object DoorKnockJs {
         function dkSnapshot(includeVisible){
           var nodes=dkReplyNodes();
           var last=nodes.length?nodes[nodes.length-1]:null;
-          var text=last&&last.innerText?
-            last.innerText.trim():'';
+          var text=dkCanonicalText(last);
           var gen=dkGenerating();
           var visible=-1;
           if(includeVisible&&dkProbe){
@@ -511,7 +695,9 @@ object DoorKnockJs {
           }
           return 'INSTALLED';
         }
-    """.trimIndent().replace("__PROBE__", PROBE_JS)
+    """.trimIndent()
+        .replace("__CANONICAL__", CANONICAL_JS)
+        .replace("__PROBE__", PROBE_JS)
 
     private val INSTALL_TEMPLATE = """
         (function(){
@@ -549,8 +735,9 @@ object DoorKnockJs {
     // extended observer pattern, but only reads the latest
     // model response and reports its FULL text to
     // MuseContainerBridge.onBossReplyFull. It fires at most
-    // once per text change, after 4s of DOM quiet (aligned
-    // with the door-knock stable window, QC1 M5) and only
+    // once per text change, after DOM quiet (4s casual,
+    // 12s when the text carries TUGAS/verdict — QC1-2
+    // false-negative generating probe mitigation) and only
     // when the shared visible-only multi-signal generating
     // probe says Gemini is not busy, so a mid-stream pause
     // never queues a partial TUGAS/verdict. It does NOT
@@ -564,100 +751,387 @@ object DoorKnockJs {
     // repeatedly while still emitting a new reply with
     // identical text. It never sends anything and never
     // forwards casual chat.
+    //
+    // QC1-1: manual-send evidence is bound to the reply
+    // baseline (identity/count/text hash) captured when
+    // generating was first seen, expires 20 minutes after
+    // generating was last seen, and is only reported for a
+    // reply provably after that baseline. Unknown probe
+    // state never arms evidence. QC1-5: busy-retry while
+    // truly generating backs off to 60s with no attempt
+    // cap (a >10-minute hang still emits when it clears);
+    // unknown-probe retry and identity-suppression retry
+    // back off and STOP after 12 attempts until the next
+    // mutation/poke, instead of probing forever.
     private val GEMINI_OBSERVER_TEMPLATE = """
         (function() {
           if (!(location.hostname === 'gemini.google.com' || location.hostname.slice(-18) === '.gemini.google.com')) return;
-          if (window.__geminiBossObserverInstalled) return;
+          // 1.4.1: reinstall when the flag survived but the
+          // observer/poke did not (SPA swap, partial teardown);
+          // a healthy install is left untouched. Last key,
+          // settled state and bound evidence survive a
+          // reinstall so the same reply is never re-emitted
+          // as fresh and evidence is never re-based.
+          if (window.__geminiBossObserverInstalled &&
+              window.__geminiBossObserver &&
+              window.__geminiBossPoke) return;
+          var wasInstalled =
+            !!window.__geminiBossObserverInstalled;
           window.__geminiBossObserverInstalled = true;
-          window.__geminiBossLastKey = '';
-          window.__geminiBossSettled = false;
-          var timer = null;
-          var lastMutationAt = 0;
-          var busyRetries = 0;
-          __PROBE__
-          function scheduleBusyRetry() {
-            // QC3 Minor3: bounded backoff while generating
-            // is on/unknown (mirrors
-            // DoorKnockLogic.stableRetryDelayMs: 4s, 8s,
-            // 16s, 30s cap, stop after 40 attempts). A DOM
-            // mutation does NOT reset busyRetries (a page
-            // mutating forever must not re-arm the loop);
-            // after the cap each mutation burst gets one
-            // emit check, and generating=false resets.
-            if (busyRetries >= 40) return;
-            var delay = Math.min(30000,
-              4000 * Math.pow(2, Math.min(busyRetries, 3)));
-            busyRetries++;
-            if (timer) clearTimeout(timer);
-            timer = setTimeout(maybeEmit, delay);
+          if (!wasInstalled) {
+            window.__geminiBossLastKey = '';
+            window.__geminiBossSettled = false;
+            window.__geminiBossEvidence = null;
           }
-          function maybeEmit() {
-            if (!window.__geminiBossSettled) return;
-            // QC1 M5: never emit a still-streaming reply.
-            // The busy check is the same visible-only
-            // multi-signal probe as the door-knock observer
-            // and the quiet window matches the 4s stable
-            // window — a 1.5s debounce could queue a partial
-            // reply during a mid-stream pause.
-            try {
-              if (dkGenerating() !== false) {
-                scheduleBusyRetry();
-                return;
-              }
-            } catch (e) {
-              scheduleBusyRetry();
-              return;
+          var timer = null;
+          // QC2 minor: mutation time survives reinstall
+          // (window), so a poke right after reinstall
+          // cannot skip the quiet gate with a reset 0.
+          // A reinstall with no recorded mutation treats
+          // install time as the last mutation: the page
+          // was already being observed, its quiet state
+          // is unknown, never proven quiet.
+          var lastMutationAt =
+            window.__geminiBossLastMutationAt || 0;
+          if (wasInstalled && !lastMutationAt) {
+            lastMutationAt = Date.now();
+            window.__geminiBossLastMutationAt =
+              lastMutationAt;
+          }
+          var busyRetries = 0;
+          var unknownRetries = 0;
+          var suppressionRetries = 0;
+          var lastGenCheckAt = 0;
+          var EVIDENCE_TTL_MS = 20 * 60 * 1000;
+          var MAX_UNKNOWN_RETRIES = 12;
+          var MAX_SUPPRESSION_RETRIES = 12;
+          __CANONICAL__
+          __PROBE__
+          function replyNodes() {
+            var nodes = document.querySelectorAll(
+              'model-response');
+            if (!nodes.length) {
+              nodes = document.querySelectorAll(
+                'message-content');
             }
-            busyRetries = 0;
-            if (lastMutationAt) {
-              var quietFor = Date.now() - lastMutationAt;
-              if (quietFor < 4000) {
-                if (timer) clearTimeout(timer);
-                timer = setTimeout(maybeEmit, 4000 - quietFor);
-                return;
-              }
+            if (!nodes.length) {
+              nodes = document.querySelectorAll(
+                '.model-response-text');
             }
+            return nodes;
+          }
+          // Latest reply + preceding-user identity, all
+          // canonical (QC1-3). Identity is the hash of the
+          // last user message PRECEDING this reply node in
+          // document order (QC3 Major1): after a new prompt
+          // is sent, the newest user-query sits AFTER the
+          // old reply; hashing that one gave the old reply
+          // a fresh identity. suppressed=1 when every user
+          // message follows the reply and none precedes it:
+          // position cannot be proven yet.
+          function lastReplyInfo() {
             var nodes;
-            try {
-              nodes = document.querySelectorAll('model-response');
-              if (!nodes.length) {
-                nodes = document.querySelectorAll('message-content');
-              }
-              if (!nodes.length) {
-                nodes = document.querySelectorAll('.model-response-text');
-              }
-            } catch (e) { return; }
-            if (!nodes.length) return;
+            try { nodes = replyNodes(); }
+            catch (e) { return null; }
+            if (!nodes.length) return null;
             var last = nodes[nodes.length - 1];
-            var text = last && last.innerText ? last.innerText.trim() : '';
-            if (!text) return;
-            // QC2-2 stable position identity, QC3 Major1:
-            // hash of the last user message PRECEDING this
-            // reply node in document order — not the last
-            // user message in the whole document. After a
-            // new prompt/summary is sent, the newest
-            // user-query sits AFTER the old reply; hashing
-            // that one gave the old reply a fresh identity
-            // and native classified the re-emit as
-            // NEW_IDENTICAL (verdict refreshed / revision
-            // re-queued). compareDocumentPosition: bit 2
-            // (PRECEDING) on last-vs-user means the user
-            // node precedes the reply; bit 4 (FOLLOWING)
-            // means it follows the reply. Lazy history /
-            // fallback-selector count rises keep the same
-            // preceding user message, so native classifies
-            // them REEMIT_OLD; a new prompt that produced
-            // this reply changes the hash. Only the len:hex
-            // hash leaves the page. UNVERIFIED-LIVE
-            // selectors; a miss sends '' and native falls
-            // back to send evidence.
+            var text = dkCanonicalText(last);
             var identity = '';
+            var suppressed = 0;
             try {
               var users = document.querySelectorAll(
                 'user-query,[data-test-id="user-query"],' +
                 '.user-query-container');
               var preceding = null;
               var followingExists = false;
+              for (var ui = 0; ui < users.length; ui++) {
+                var pos = 0;
+                try {
+                  pos = last.compareDocumentPosition(
+                    users[ui]);
+                } catch (e2) { pos = 0; }
+                if (pos & 2) {
+                  preceding = users[ui];
+                } else if (pos & 4) {
+                  followingExists = true;
+                }
+              }
+              if (!preceding && followingExists) {
+                suppressed = 1;
+              }
+              if (preceding) {
+                var ut = dkCanonicalText(preceding);
+                if (ut) identity = dkTextHash(ut);
+              }
+            } catch (e) { identity = ''; }
+            return {
+              text: text,
+              count: nodes.length,
+              identity: identity,
+              suppressed: suppressed,
+              hash: dkTextHash(text)
+            };
+          }
+          function liveEvidence() {
+            var ev = window.__geminiBossEvidence;
+            if (!ev) return null;
+            if (Date.now() > ev.expiresAt) {
+              window.__geminiBossEvidence = null;
+              return null;
+            }
+            return ev;
+          }
+          // Arm only on a REAL generating sighting, bound
+          // to the reply baseline at that moment. Refresh
+          // extends expiry, never re-bases onto the
+          // streaming partial.
+          function armEvidence() {
+            var now = Date.now();
+            var ev = liveEvidence();
+            if (ev) {
+              ev.expiresAt = now + EVIDENCE_TTL_MS;
+              ev.lastGeneratingAt = now;
+              return;
+            }
+            var info = lastReplyInfo();
+            window.__geminiBossEvidence = {
+              identity: info ? info.identity : '',
+              count: info ? info.count : -1,
+              hash: info ? info.hash : '',
+              expiresAt: now + EVIDENCE_TTL_MS,
+              lastGeneratingAt: now
+            };
+          }
+          function evidenceApplies(info) {
+            var ev = liveEvidence();
+            if (!ev || !info) return false;
+            // QC2 minor: empty baseline (first reply in
+            // a fresh chat) still applies to that reply.
+            if (!ev.identity && !ev.hash &&
+                ev.count <= 0 && info.count >= 1 &&
+                info.hash) return true;
+            if (ev.identity && info.identity &&
+                info.identity !== ev.identity) return true;
+            if (ev.count >= 0 &&
+                info.count > ev.count) return true;
+            return !!info.hash && !!ev.hash &&
+              info.hash !== ev.hash &&
+              (!info.identity || !ev.identity ||
+               info.identity === ev.identity) &&
+              info.count >= ev.count;
+          }
+          function isBaselineReply(info) {
+            var ev = liveEvidence();
+            if (!ev || !info) return false;
+            return !!info.hash && info.hash === ev.hash &&
+              info.count === ev.count &&
+              (!info.identity || !ev.identity ||
+               info.identity === ev.identity);
+          }
+          function scheduleRetry(delay) {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(maybeEmit, delay);
+          }
+          function scheduleBusyRetry(generatingTrue) {
+            if (generatingTrue) {
+              // Real generating: evidence + patient retry
+              // (4s..60s backoff, no cap — a long Gemini
+              // hang must still emit when it clears).
+              armEvidence();
+              unknownRetries = 0;
+              var delay = Math.min(60000,
+                4000 * Math.pow(2,
+                  Math.min(busyRetries, 4)));
+              busyRetries++;
+              scheduleRetry(delay);
+              return;
+            }
+            // Unknown probe: NO evidence, bounded retry.
+            // A persistently unreadable page stops probing
+            // until the next mutation/poke re-arms it; the
+            // native snapshot loop is the safety net.
+            unknownRetries++;
+            if (unknownRetries > MAX_UNKNOWN_RETRIES) {
+              return;
+            }
+            scheduleRetry(Math.min(30000,
+              4000 * Math.pow(2,
+                Math.min(unknownRetries - 1, 3))));
+          }
+          function maybeEmit() {
+            if (!window.__geminiBossSettled) return;
+            var gen = null;
+            try { gen = dkGenerating(); }
+            catch (e) { gen = null; }
+            if (gen !== false) {
+              scheduleBusyRetry(gen === true);
+              return;
+            }
+            busyRetries = 0;
+            unknownRetries = 0;
+            var info = lastReplyInfo();
+            if (!info || !info.text) return;
+            if (info.suppressed) {
+              // Position unprovable yet: bounded backoff,
+              // then stop until mutation/poke (QC1-5).
+              suppressionRetries++;
+              if (suppressionRetries >
+                  MAX_SUPPRESSION_RETRIES) {
+                return;
+              }
+              scheduleRetry(Math.min(30000,
+                4000 * Math.pow(2,
+                  Math.min(suppressionRetries - 1, 3))));
+              return;
+            }
+            suppressionRetries = 0;
+            // Generating ended and the latest reply is
+            // still the evidence baseline: no new reply
+            // was produced. Clear evidence so it cannot
+            // later bless a lazy-load re-emit (QC1-1).
+            if (isBaselineReply(info)) {
+              window.__geminiBossEvidence = null;
+            }
+            if (lastMutationAt) {
+              var hasTaskOrVerdict =
+                /TUGAS\s*:/i.test(info.text) ||
+                /(^|\n)\s*(STATUS\s*:\s*)?(LOLOS|REVISI|DITAHAN)\b/i
+                  .test(info.text);
+              var quietNeeded = hasTaskOrVerdict ? 12000 : 4000;
+              var quietFor = Date.now() - lastMutationAt;
+              if (quietFor < quietNeeded) {
+                scheduleRetry(quietNeeded - quietFor);
+                return;
+              }
+            }
+            var key = info.identity + '\n' + info.count +
+              '\n' + info.text;
+            if (key === window.__geminiBossLastKey) {
+              // Already emitted this exact reply: bound
+              // evidence for it is spent, never sticky.
+              if (evidenceApplies(info)) {
+                window.__geminiBossEvidence = null;
+              }
+              return;
+            }
+            window.__geminiBossLastKey = key;
+            var ev = liveEvidence();
+            var applies = evidenceApplies(info);
+            if (window.MuseContainerBridge &&
+                window.MuseContainerBridge.onBossReplyFull) {
+              window.MuseContainerBridge.onBossReplyFull(
+                info.text, info.count, info.identity,
+                applies ? 1 : 0,
+                applies && ev ? ev.identity : '',
+                applies && ev ? ev.count : -1,
+                applies && ev ? ev.hash : '');
+            }
+            if (applies) {
+              window.__geminiBossEvidence = null;
+            }
+          }
+          function attachObserver() {
+            var target = document;
+            if (!target) return;
+            if (window.__geminiBossObserverTarget === target && window.__geminiBossObserver) return;
+            if (window.__geminiBossObserver) { try { window.__geminiBossObserver.disconnect(); } catch (e) {} }
+            var observer = new MutationObserver(function() {
+              lastMutationAt = Date.now();
+              window.__geminiBossLastMutationAt =
+                lastMutationAt;
+              // Page moved: bounded retries re-arm.
+              unknownRetries = 0;
+              suppressionRetries = 0;
+              var nowMs = Date.now();
+              if (nowMs - lastGenCheckAt >= 3000) {
+                lastGenCheckAt = nowMs;
+                try {
+                  if (dkGenerating() === true) {
+                    armEvidence();
+                  }
+                } catch (e) {}
+              }
+              if (timer) clearTimeout(timer);
+              timer = setTimeout(maybeEmit, 4000);
+            });
+            observer.observe(target, {
+              childList: true, subtree: true,
+              characterData: true, attributes: true,
+              attributeFilter: [
+                'aria-label', 'aria-busy', 'data-testid'
+              ]
+            });
+            window.__geminiBossObserver = observer;
+            window.__geminiBossObserverTarget = target;
+          }
+          // Native always-on loop pokes this every tick;
+          // maybeEmit stays quiet/busy gated (persisted
+          // lastMutationAt, so poke/reinstall cannot skip
+          // quiet), so a poke can never queue a partial
+          // reply. QC2 minor: a poke does NOT reset the
+          // bounded retry caps — only a real mutation
+          // re-arms them, or an unreadable page would be
+          // probed forever at tick rate. Once a cap is
+          // spent the poke is a no-op until mutation; the
+          // native snapshot loop is the safety net.
+          window.__geminiBossPoke = function() {
+            window.__geminiBossSettled = true;
+            if (unknownRetries > MAX_UNKNOWN_RETRIES ||
+                suppressionRetries >
+                  MAX_SUPPRESSION_RETRIES) {
+              return;
+            }
+            maybeEmit();
+          };
+          // QC2 M1: native consumption/clear removes the
+          // page copy too (see clearBossEvidenceJs).
+          window.__geminiBossClearEvidence = function() {
+            window.__geminiBossEvidence = null;
+          };
+          setTimeout(function() {
+            window.__geminiBossSettled = true;
+            maybeEmit();
+          }, 2500);
+          attachObserver();
+        })();
+    """.trimIndent()
+
+
+    // 1.4.1-bos native Boss snapshot (see bossReplySnapshotJs).
+    // QC1-3 canonical text/identity; QC1-1 also reports the
+    // page-side bound evidence baseline (if live) so the
+    // native loop can adopt the earlier baseline instead
+    // of arming a later one.
+    private val BOSS_SNAPSHOT_TEMPLATE = """
+        (function() {
+          var hostOk = (location.hostname === 'gemini.google.com' ||
+            location.hostname.slice(-18) === '.gemini.google.com');
+          if (!hostOk) {
+            return JSON.stringify({
+              hostOk: 0, text: '', count: 0,
+              identity: '', generating: -1
+            });
+          }
+          __CANONICAL__
+          __PROBE__
+          var nodes = document.querySelectorAll('model-response');
+          if (!nodes.length) {
+            nodes = document.querySelectorAll('message-content');
+          }
+          if (!nodes.length) {
+            nodes = document.querySelectorAll('.model-response-text');
+          }
+          var last = nodes.length ? nodes[nodes.length - 1] : null;
+          var text = dkCanonicalText(last);
+          var identity = '';
+          var suppressed = 0;
+          try {
+            var users = document.querySelectorAll(
+              'user-query,[data-test-id="user-query"],' +
+              '.user-query-container');
+            var preceding = null;
+            var followingExists = false;
+            if (last) {
               for (var ui = 0; ui < users.length; ui++) {
                 var pos = 0;
                 try {
@@ -669,80 +1143,44 @@ object DoorKnockJs {
                   followingExists = true;
                 }
               }
-              if (!preceding && followingExists) {
-                // QC3 Major1: every user message found is
-                // AFTER this reply (a newer prompt is
-                // waiting for its own reply) and none
-                // precedes it, so this reply's position
-                // identity cannot be proven. Suppress the
-                // emit without touching the last key; the
-                // new reply's arrival mutates the DOM and
-                // re-arms maybeEmit with a preceding user.
-                return;
-              }
-              if (preceding) {
-                var ut = preceding.innerText ?
-                  preceding.innerText.trim() : '';
-                if (ut) {
-                  var sample = ut.length > 2304 ?
-                    ut.slice(0, 256) + '\n' +
-                      ut.slice(-2048) : ut;
-                  var h = 5381;
-                  for (var i = 0; i < sample.length; i++) {
-                    h = ((h << 5) + h +
-                      sample.charCodeAt(i)) >>> 0;
-                  }
-                  identity = ut.length + ':' +
-                    h.toString(16);
-                }
-              }
-            } catch (e) { identity = ''; }
-            // Key includes identity + count so a NEW reply
-            // with identical text still emits, while
-            // re-emitting the same pre-existing reply after
-            // a restart does not queue twice — native
-            // de-duplication decides fresh vs re-emit,
-            // never the count alone.
-            var key = identity + '\n' + nodes.length +
-              '\n' + text;
-            if (key === window.__geminiBossLastKey) return;
-            window.__geminiBossLastKey = key;
-            if (window.MuseContainerBridge && window.MuseContainerBridge.onBossReplyFull) {
-              window.MuseContainerBridge.onBossReplyFull(text, nodes.length, identity);
             }
-          }
-          function attachObserver() {
-            // Heat fix (1.3.2-bos): observe the document
-            // itself, not body. Body/html replacements are
-            // childList mutations under the document, so
-            // this observer survives SPA swaps by itself.
-            // Emitting still happens only via the debounced
-            // path (4s of quiet, QC1 M5) and the 2.5s settle
-            // emit below (still quiet/busy gated in
-            // maybeEmit) — never mid-stream.
-            var target = document;
-            if (!target) return;
-            if (window.__geminiBossObserverTarget === target && window.__geminiBossObserver) return;
-            if (window.__geminiBossObserver) { try { window.__geminiBossObserver.disconnect(); } catch (e) {} }
-            var observer = new MutationObserver(function() {
-              lastMutationAt = Date.now();
-              if (timer) clearTimeout(timer);
-              timer = setTimeout(maybeEmit, 4000);
-            });
-            observer.observe(target, { childList: true, subtree: true, characterData: true });
-            window.__geminiBossObserver = observer;
-            window.__geminiBossObserverTarget = target;
-          }
-          setTimeout(function() {
-            window.__geminiBossSettled = true;
-            // Emit the pre-existing reply (e.g. a TUGAS
-            // reply written before this WebView opened)
-            // once, instead of baselining it away.
-            maybeEmit();
-          }, 2500);
-          attachObserver();
-        })();
+            if (last && !preceding && followingExists) {
+              suppressed = 1;
+            }
+            if (preceding) {
+              var ut = dkCanonicalText(preceding);
+              if (ut) identity = dkTextHash(ut);
+            }
+          } catch (e) { identity = ''; }
+          var gen = null;
+          try { gen = dkGenerating(); } catch (e) { gen = null; }
+          var ev = window.__geminiBossEvidence;
+          var evLive = !!ev && Date.now() <= ev.expiresAt;
+          return JSON.stringify({
+            hostOk: 1,
+            text: text,
+            count: nodes.length,
+            identity: identity,
+            suppressed: suppressed,
+            generating: gen === null ? -1 : (gen ? 1 : 0),
+            evidenceLive: evLive ? 1 : 0,
+            evidenceIdentity: evLive ? ev.identity : '',
+            evidenceCount: evLive ? ev.count : -1,
+            evidenceHash: evLive ? ev.hash : '',
+            evidenceExpiresInMs: evLive ?
+              Math.max(0, ev.expiresAt - Date.now()) : 0,
+            // QC2 minor: age of the last generating
+            // sighting (page clock delta), so native can
+            // bridge lastGeneratingAtMs without extending
+            // the TTL to "now". -1 = unknown (old page).
+            evidenceGeneratingAgeMs: evLive &&
+              ev.lastGeneratingAt ?
+              Math.max(0, Date.now() -
+                ev.lastGeneratingAt) : -1
+          });
+        })()
     """.trimIndent()
+
 
     private val REMOVE_TEMPLATE = """
         (function(){

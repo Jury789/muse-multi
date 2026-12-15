@@ -273,31 +273,105 @@ object CourierLogic {
      * QC verdict from a Gemini reply. Only a verdict token at
      * the START of a line counts (optional bullet/bold/heading),
      * so the word "revisi" inside a TUGAS line or mid-sentence
-     * never fakes a REVISI verdict. Returns "LOLOS", "REVISI"
-     * or null.
+     * never fakes a REVISI verdict. Returns "LOLOS", "REVISI",
+     * "DITAHAN" (1.4.1: Gemini held the loop, live
+     * 2026-12-15 "STATUS: DITAHAN" was not detected) or null.
      */
     fun parseQcVerdict(replyText: String): String? {
         for (rawLine in replyText.lineSequence()) {
-            val line = rawLine.trim()
+            val upper = verdictLineUpper(rawLine)
+            for (verdict in listOf("LOLOS", "REVISI", "DITAHAN")) {
+                if (upper == verdict ||
+                    upper.startsWith("$verdict ") ||
+                    upper.startsWith("$verdict:") ||
+                    upper.startsWith("$verdict.") ||
+                    upper.startsWith("$verdict!") ||
+                    upper.startsWith("$verdict,") ||
+                    upper.startsWith("$verdict—") ||
+                    upper.startsWith("$verdict-")
+                ) return verdict
+            }
+        }
+        return null
+    }
+
+    /** Normalised verdict-line head shared by parse/reason. */
+    private fun verdictLineUpper(rawLine: String): String {
+        val line = rawLine.trim()
+            .trimStart('#', '-', '*', '>', ' ', '\t')
+            .replace("**", "")
+            .trim()
+        // "Verdict: LOLOS" / "STATUS: DITAHAN" / "1. REVISI".
+        return line.uppercase()
+            .replace(Regex("^VERDICT\\s*:\\s*"), "")
+            .replace(Regex("^STATUS\\s*:\\s*"), "")
+            .replace(Regex("^QC\\s*:\\s*"), "")
+            .replace(Regex("^[0-9]+[.)]\\s*"), "")
+    }
+
+    /**
+     * Short reason beside a verdict: text after the token on
+     * the same line, else the next non-blank line. URLs are
+     * stripped and length capped — the reason reaches the
+     * panel and Salin Laporan Tes, which never carry links
+     * or chat dumps.
+     */
+    fun parseVerdictReason(
+        replyText: String,
+        verdict: String
+    ): String {
+        val lines = replyText.lines()
+        for ((index, rawLine) in lines.withIndex()) {
+            val upper = verdictLineUpper(rawLine)
+            if (upper != verdict &&
+                !upper.startsWith("$verdict ") &&
+                !upper.startsWith("$verdict:") &&
+                !upper.startsWith("$verdict.") &&
+                !upper.startsWith("$verdict!") &&
+                !upper.startsWith("$verdict,") &&
+                !upper.startsWith("$verdict—") &&
+                !upper.startsWith("$verdict-")
+            ) {
+                continue
+            }
+            val cleanLine = rawLine.trim()
                 .trimStart('#', '-', '*', '>', ' ', '\t')
                 .replace("**", "")
                 .trim()
-            var upper = line.uppercase()
-            // "Verdict: LOLOS" / "1. REVISI" forms.
-            upper = upper
-                .replace(Regex("^VERDICT\\s*:\\s*"), "")
-                .replace(Regex("^QC\\s*:\\s*"), "")
+                .replace(
+                    Regex("(?i)^(verdict|status|qc)\\s*:\\s*"),
+                    ""
+                )
                 .replace(Regex("^[0-9]+[.)]\\s*"), "")
-            if (upper == "LOLOS" || upper.startsWith("LOLOS ") ||
-                upper.startsWith("LOLOS:") || upper.startsWith("LOLOS.") ||
-                upper.startsWith("LOLOS!") || upper.startsWith("LOLOS,")
-            ) return "LOLOS"
-            if (upper == "REVISI" || upper.startsWith("REVISI ") ||
-                upper.startsWith("REVISI:") || upper.startsWith("REVISI.") ||
-                upper.startsWith("REVISI!") || upper.startsWith("REVISI,")
-            ) return "REVISI"
+            val sameLine = cleanLine
+                .substring(verdict.length.coerceAtMost(
+                    cleanLine.length
+                ))
+                .trim()
+                .trimStart(':', '.', '!', ',', '—', '-', ' ')
+                .trim()
+            val candidate = sameLine.ifBlank {
+                lines.drop(index + 1)
+                    .firstOrNull { it.isNotBlank() }
+                    ?.trim()
+                    ?.trimStart('#', '-', '*', '>', ' ', '\t')
+                    ?.replace("**", "")
+                    ?.trim()
+                    .orEmpty()
+            }
+            // A following TUGAS/verdict line is not a reason.
+            if (candidate.uppercase().startsWith("TUGAS") ||
+                parseQcVerdict(candidate) != null
+            ) {
+                return ""
+            }
+            return candidate
+                .replace(Regex("https?://\\S+"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(160)
         }
-        return null
+        return ""
     }
 
     /**
@@ -357,4 +431,42 @@ object CourierLogic {
         verdictFresh || newPending > 0 ||
             (replyChanged && stableReplyPolls >= 3 &&
                 notGeneratingPolls >= 2)
+
+    /**
+     * 1.4.1-bos — when the Boss watch may declare "reply
+     * finished, no TUGAS/verdict" WITHOUT queue/verdict
+     * evidence. Live 1.4.0: the panel said that at 12s while
+     * Gemini was still writing (an early REPLY_STABLE knock
+     * on partial/old text plus a generating-probe miss
+     * granted full stable credit), the watch ended, and the
+     * queue only appeared after opening the Boss profile.
+     * Now: a changed reply must be proven against the
+     * watch-start baseline, stable, not generating, AND at
+     * least [BOSS_NO_QUEUE_MIN_ELAPSED_MS] old; no change at
+     * all needs the longer bound. Evidence (queue/verdict)
+     * still settles immediately via [bossWatchSettled].
+     */
+    fun bossWatchNoQueueSettled(
+        elapsedMs: Long,
+        replyChangedFromBaseline: Boolean,
+        stableReplyPolls: Int,
+        notGeneratingPolls: Int,
+        verdictFresh: Boolean,
+        newPending: Int
+    ): Boolean {
+        if (verdictFresh || newPending > 0) return false
+        if (replyChangedFromBaseline) {
+            return elapsedMs >= BOSS_NO_QUEUE_MIN_ELAPSED_MS &&
+                stableReplyPolls >= 3 &&
+                notGeneratingPolls >= 2
+        }
+        return elapsedMs >= BOSS_NO_REPLY_MIN_ELAPSED_MS &&
+            notGeneratingPolls >= 2
+    }
+
+    /** Min watch age before "finished, no TUGAS" is honest. */
+    const val BOSS_NO_QUEUE_MIN_ELAPSED_MS = 60_000L
+
+    /** Min watch age before "no reply detected" is honest. */
+    const val BOSS_NO_REPLY_MIN_ELAPSED_MS = 120_000L
 }

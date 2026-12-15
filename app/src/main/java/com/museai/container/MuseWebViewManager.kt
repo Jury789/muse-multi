@@ -91,15 +91,35 @@ class MuseWebViewManager {
     @Volatile
     var evictProtectedAccountIds: Set<String> = emptySet()
 
+    /**
+     * 1.4.1-bos always-on Boss observer: while the Boss
+     * profile is warm its page stays awake (never paused,
+     * never evicted, global timers not paused under it) so
+     * a TUGAS reply to a command Ambri typed by hand queues
+     * on home without reopening the profile. Boss only —
+     * workers still pause/rest exactly as before (heat).
+     * Cleared on long background / Boss destroy, after
+     * which pauseAllWebViews rests everything again.
+     */
+    @Volatile
+    var bossObserverAccountId: String? = null
+
+    fun isBossObserver(accountId: String): Boolean =
+        accountId == bossObserverAccountId
+
     /** Pause the global JS timers again after a home poll. */
     fun pauseTimersGlobal() {
         if (keepAwakeAccountIds.isNotEmpty()) return
+        // 1.4.1: timers are global; pausing them freezes
+        // the always-on Boss observer too.
+        if (bossObserverAccountId != null) return
         val webView = cachedWebViews.values.firstOrNull() ?: return
         runOnMain { runCatching { webView.pauseTimers() } }
     }
 
     fun pauseWebView(accountId: String) {
         if (accountId in keepAwakeAccountIds) return
+        if (isBossObserver(accountId)) return
         cachedWebViews[accountId]?.let { webView ->
             runOnMain { runCatching { webView.onPause() } }
         }
@@ -182,8 +202,15 @@ class MuseWebViewManager {
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
     // Tahap 1 — Boss: full Gemini reply text (not the 140-char preview).
-    private val bossReplyCallbacks =
-        mutableMapOf<String, (String, Int, String) -> Unit>()
+    // QC1-1: the 4th argument is the BOUND manual-send
+    // evidence (baseline identity/count/text hash +
+    // expiry), or null. A bare boolean could be spent on
+    // the old reply or stick past its generation.
+    private val bossReplyCallbacks = mutableMapOf<
+        String,
+        (String, Int, String,
+            BossObserverLogic.ManualEvidence?) -> Unit
+        >()
     // 1.4.0-bos "ketuk pintu": door-knock events from the
     // driven page's MutationObserver (see DoorKnockJs).
     // (token, kind, generating -1|0|1, replyLen, replyHash,
@@ -208,8 +235,10 @@ class MuseWebViewManager {
         onApprovalsUpdated: (Int) -> Unit,
         onScheduledTasksUpdated: (List<String>) -> Unit,
         // Tahap 1 — Boss only; ignored for Muse workers.
-        onBossReplyFull: (String, Int, String) -> Unit =
-            { _, _, _ -> }
+        // 1.4.1 QC1-1: + bound manual-send evidence.
+        onBossReplyFull: (String, Int, String,
+            BossObserverLogic.ManualEvidence?) -> Unit =
+            { _, _, _, _ -> }
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
@@ -227,9 +256,19 @@ class MuseWebViewManager {
      * paths alone race with waitForComposerReady/sendPrompt.
      */
     private fun ensureWebViewAwake(webView: WebView) {
-        if (!appForeground) return
+        // 1.4.1: during the bounded background Boss watch
+        // (and courier runs) the driven/observed page may
+        // wake even while the activity is paused; every
+        // other page still rests in background (heat).
+        val accountId = cachedWebViews.entries
+            .firstOrNull { it.value === webView }?.key
+        val mayWake = appForeground ||
+            (accountId != null &&
+                (accountId in keepAwakeAccountIds ||
+                    isBossObserver(accountId)))
+        if (!mayWake) return
         runCatching {
-            if (appForeground) webView.resumeTimers()
+            webView.resumeTimers()
             webView.onResume()
         }
     }
@@ -574,6 +613,81 @@ class MuseWebViewManager {
     }
 
     /**
+     * 1.4.1-bos — always-on Boss observer snapshot JSON
+     * (text/count/identity/generating/hostOk, see
+     * DoorKnockJs.bossReplySnapshotJs). Empty string when
+     * the Boss profile is not warm.
+     */
+    fun bossReplySnapshot(
+        profileId: String,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("")
+            return
+        }
+        evalJs(webView, DoorKnockJs.bossReplySnapshotJs()) { raw ->
+            onResult(decodeJsString(raw))
+        }
+    }
+
+    /**
+     * 1.4.1-bos — poke the page Boss observer, reinstall
+     * only when the light poke says it is gone. QC2 minor
+     * (heat): the old poke re-sent the whole ~17k
+     * observer script every native tick; now a live
+     * observer gets a tiny poke and the full script is
+     * sent once per (re)install. Fire-and-forget; the
+     * emit stays quiet/busy gated in JS.
+     */
+    fun pokeBossObserver(profileId: String) {
+        val webView = cachedWebViews[profileId] ?: return
+        evalJs(webView, DoorKnockJs.bossObserverPokeJs()) { raw ->
+            if (decodeJsString(raw) != "POKED") {
+                evalJs(
+                    webView, DoorKnockJs.geminiObserverJs()
+                ) { }
+            }
+        }
+    }
+
+    /**
+     * QC2 M1 — clear page-side bound manual evidence so
+     * native consumption/clear cannot be undone by the
+     * next snapshot re-adopting the page copy.
+     * Fire-and-forget; native also remembers the consumed
+     * baseline in case this races a page reload.
+     */
+    fun clearBossEvidence(profileId: String) {
+        val webView = cachedWebViews[profileId] ?: return
+        evalJs(webView, DoorKnockJs.clearBossEvidenceJs()) { }
+    }
+
+    /**
+     * 1.4.1-bos — feed a native Boss snapshot into the
+     * exact same handler the page observer emit uses, so
+     * manual/template/verdict replies share one queue path.
+     */
+    fun deliverBossReply(
+        profileId: String,
+        fullText: String,
+        replyCount: Int,
+        identityHash: String,
+        evidence: BossObserverLogic.ManualEvidence?
+    ) {
+        bossReplyCallbacks[profileId]?.invoke(
+            fullText, replyCount, identityHash, evidence
+        )
+    }
+
+    /** Rest the Boss observer page too (long background). */
+    fun restBossObserver() {
+        bossObserverAccountId = null
+        pauseAllWebViews()
+    }
+
+    /**
      * 1.3.5-bos — safe composer diagnostics for the panel error
      * and "Salin Laporan Tes": host+path (no query), readyState,
      * visibility, composer found/tag, viewport, plus native
@@ -723,6 +837,12 @@ class MuseWebViewManager {
                 existing.invalidate()
                 if (existing.url.isNullOrBlank() || existing.url == "about:blank") {
                     existing.loadUrl(account.targetUrl)
+                } else if (account.isBoss) {
+                    // 1.4.1: SPA navigation never refires
+                    // onPageFinished; poke the always-on
+                    // observer on every reuse (QC2: light
+                    // poke, full reinstall only if gone).
+                    pokeBossObserver(account.id)
                 } else {
                     if (account.id !in keepAwakeAccountIds) {
                         existing.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(false)", null)
@@ -760,7 +880,10 @@ class MuseWebViewManager {
                 override fun onViewDetachedFromWindow(v: View) {
                     // Courier-driven profile stays awake off-screen
                     // so Ambri can monitor from the home panel.
-                    if (account.id !in keepAwakeAccountIds) {
+                    // 1.4.1: the observed Boss page too.
+                    if (account.id !in keepAwakeAccountIds &&
+                        !isBossObserver(account.id)
+                    ) {
                         (v as? WebView)?.onPause()
                     }
                 }
@@ -955,7 +1078,9 @@ class MuseWebViewManager {
         cachedWebViews.forEach { (id, webView) ->
             // Never pause a profile the courier is driving, even
             // when Ambri opens the monitored profile manually.
-            if (id != exceptId && id !in keepAwakeAccountIds) {
+            if (id != exceptId && id !in keepAwakeAccountIds &&
+                !isBossObserver(id)
+            ) {
                 runCatching { webView.onPause() }
             }
         }
@@ -965,12 +1090,18 @@ class MuseWebViewManager {
         // 1.3.8-bos: never pause courier keep-awake profiles or
         // global JS timers while a run drives them, even if a
         // stray home/background path calls this mid-run.
+        // 1.4.1: same for the always-on observed Boss page;
+        // restBossObserver() clears it first when resting
+        // for real (long background / destroy).
         cachedWebViews.forEach { (id, webView) ->
-            if (id !in keepAwakeAccountIds) {
+            if (id !in keepAwakeAccountIds &&
+                !isBossObserver(id)
+            ) {
                 runCatching { webView.onPause() }
             }
         }
         if (keepAwakeAccountIds.isNotEmpty()) return
+        if (bossObserverAccountId != null) return
         // Heat fix (1.3.2-bos): also pause JS timers so the three
         // warm pages (Gemini + 2 Muse) truly rest at home / in the
         // background instead of running their observers and page
@@ -1013,7 +1144,8 @@ class MuseWebViewManager {
         while (cachedWebViews.size >= MAX_WARM_WEBVIEWS) {
             val victim = cachedWebViews.keys.firstOrNull {
                 it != exceptId && it !in keepAwakeAccountIds &&
-                    it !in evictProtectedAccountIds
+                    it !in evictProtectedAccountIds &&
+                    !isBossObserver(it)
             } ?: break
             destroyWebView(victim, clearCache = false)
         }
@@ -1044,6 +1176,9 @@ class MuseWebViewManager {
         bossReplyCallbacks.remove(profileId)
         doorKnockCallbacks.remove(profileId)
         pageLoading.remove(profileId)
+        if (bossObserverAccountId == profileId) {
+            bossObserverAccountId = null
+        }
     }
 
     fun destroyWebView(profileId: String, clearCache: Boolean = true) {
@@ -1170,23 +1305,77 @@ class MuseWebViewManager {
             postToWebView { incomingMessageCallbacks[accountId]?.invoke(clean) }
         }
 
-        /** Tahap 1 — Boss: full Gemini reply text, called by GEMINI_OBSERVER_JS. */
+        /**
+         * Tahap 1 — Boss: full Gemini reply text, called
+         * by GEMINI_OBSERVER_JS. QC1-1: sendEvidence=1
+         * only with the bound baseline (identity/count/
+         * text hash captured when generating started);
+         * native re-checks that this reply is after that
+         * baseline before classify may use it.
+         */
+        @JavascriptInterface
+        fun onBossReplyFull(
+            fullText: String,
+            replyCount: Int,
+            identityHash: String,
+            sendEvidence: Int,
+            evidenceIdentity: String,
+            evidenceCount: Int,
+            evidenceHash: String
+        ) {
+            val clean = BossCourier.canonicalReplyText(
+                fullText
+            )
+            if (clean.isEmpty()) return
+            val identity = identityHash.trim().take(64)
+            val nowMs = android.os.SystemClock
+                .elapsedRealtime()
+            val evidence = if (sendEvidence != 0) {
+                BossObserverLogic.ManualEvidence(
+                    baselineIdentity =
+                        evidenceIdentity.trim().take(64),
+                    baselineCount = evidenceCount,
+                    baselineTextHash =
+                        evidenceHash.trim().take(128),
+                    armedAtMs = nowMs,
+                    lastGeneratingAtMs = nowMs
+                )
+            } else {
+                null
+            }
+            postToWebView {
+                bossReplyCallbacks[accountId]
+                    ?.invoke(
+                        clean, replyCount, identity, evidence
+                    )
+            }
+        }
+
+        /** Legacy 4-arg emit (unbound evidence: ignored). */
+        @JavascriptInterface
+        fun onBossReplyFull(
+            fullText: String,
+            replyCount: Int,
+            identityHash: String,
+            sendEvidence: Int
+        ) {
+            onBossReplyFull(
+                fullText, replyCount, identityHash,
+                0, "", -1, ""
+            )
+        }
+
+        /** Legacy 3-arg emit (page JS from before 1.4.1). */
         @JavascriptInterface
         fun onBossReplyFull(
             fullText: String,
             replyCount: Int,
             identityHash: String
         ) {
-            val clean = fullText.trim()
-            if (clean.isEmpty()) return
-            // QC2-2: identityHash is a len:hex hash of the
-            // preceding user message (never its text), the
-            // stable position identity for de-duplication.
-            val identity = identityHash.trim().take(64)
-            postToWebView {
-                bossReplyCallbacks[accountId]
-                    ?.invoke(clean, replyCount, identity)
-            }
+            onBossReplyFull(
+                fullText, replyCount, identityHash,
+                0, "", -1, ""
+            )
         }
 
         /**
@@ -1274,17 +1463,18 @@ class MuseWebViewManager {
         // for ready/read/send/click/diagnostics, exact ID+EN
         // labels first, button must sit beside the composer).
 
-        private val GEMINI_LAST_REPLY_JS = """
-            (function(){
-              if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com')) return '';
+        // QC1-3: canonical extraction, same as observer
+        // emit / snapshot / door-knock paths.
+        private val GEMINI_LAST_REPLY_JS =
+            "(function(){\n" +
+                DoorKnockJs.canonicalTextJs() + "\n" +
+                """if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com')) return '';
               var nodes=document.querySelectorAll('model-response');
               if(!nodes.length) nodes=document.querySelectorAll('message-content');
               if(!nodes.length) nodes=document.querySelectorAll('.model-response-text');
               if(!nodes.length) return '';
-              var last=nodes[nodes.length-1];
-              return last.innerText ? last.innerText.trim() : '';
-            })()
-        """.trimIndent()
+              return dkCanonicalText(nodes[nodes.length-1]);
+            })()""".trimIndent()
 
 
 

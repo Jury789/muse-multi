@@ -22,7 +22,7 @@ val keystoreProperties = Properties().apply {
 // Single source for the version shown in the app AND in
 // the APK file name (Ambri's Download folder filled with
 // muse-multi-debug-apk (2)-(10).zip, all identical names).
-val appVersionName = "1.4.0-bos"
+val appVersionName = "1.4.1-bos"
 val versionedApkName = "muse-multi-$appVersionName.apk"
 
 android {
@@ -33,7 +33,7 @@ android {
         applicationId = "com.museai.container"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
+        versionCode = 15
         versionName = appVersionName
     }
 
@@ -107,11 +107,11 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
-// 1.4.0-bos: the APK file itself carries the version
-// (muse-multi-1.4.0-bos.apk) instead of app-debug.apk, so
+// 1.4.1-bos: the APK file itself carries the version
+// (muse-multi-1.4.1-bos.apk) instead of app-debug.apk, so
 // extracted builds in Ambri's Download folder are
 // distinguishable. Signing and applicationId are
-// untouched (versionCode 13 -> 14), so install-over
+// untouched (versionCode 14 -> 15), so install-over
 // keeps working.
 //
 // Workflow caveat (honest): .github/workflows/android.yml
@@ -155,7 +155,7 @@ dependencies {
 // output and copies the versioned APK onto it in
 // doLast. The workflow runs assembleDebug, so the zip
 // still honestly contains app-debug.apk (identical
-// bytes to muse-multi-1.4.0-bos.apk beside it locally).
+// bytes to muse-multi-1.4.1-bos.apk beside it locally).
 //
 // CI Run #17: NOT tasks.named("assembleDebug") — named()
 // looks the task up immediately and throws

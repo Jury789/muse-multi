@@ -32,12 +32,10 @@ class QcStage140Qc3Test {
         )
         // The old last-in-document pick is gone.
         assertFalse(js.contains("users[users.length - 1]"))
-        // Emit still carries text + count + identity.
-        assertTrue(
-            js.contains(
-                "onBossReplyFull(text, nodes.length, identity)"
-            )
-        )
+        // Emit carries text + count + identity + bound
+        // evidence baseline (QC1-1).
+        assertTrue(js.contains("onBossReplyFull("))
+        assertTrue(js.contains("info.text, info.count, info.identity"))
     }
 
     // Major2: pre-send count/hash evidence. Fast reply

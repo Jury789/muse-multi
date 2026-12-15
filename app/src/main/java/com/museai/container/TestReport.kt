@@ -255,7 +255,13 @@ object TestReport {
         // 1.4.0-bos: door-knock event log (clock, profile,
         // event kind, wait state only — never chat content).
         doorKnockLogLines: List<String> = emptyList(),
-        progressPercent: Int? = null
+        progressPercent: Int? = null,
+        // 1.4.1-bos: last Gemini verdict (LOLOS/REVISI/
+        // DITAHAN + short reason + queue remaining) and
+        // always-on Boss observer state. Pre-sanitised by
+        // BossObserverLogic; never chat content.
+        verdictLine: String? = null,
+        observerLine: String? = null
     ): String = buildString {
         appendLine("Laporan Tes Muse Multi")
         appendLine("Versi: $versionName")
@@ -282,6 +288,12 @@ object TestReport {
         }
         appendLine()
         appendLine("Antrean tugas Bos: $queueCount")
+        if (verdictLine != null) {
+            appendLine(verdictLine)
+        }
+        if (observerLine != null) {
+            appendLine(observerLine)
+        }
         appendLine("Tugas selesai tersimpan: $completedCount")
         appendLine("Ringkasan tersimpan: $stashedSummaryCount")
         appendLine()

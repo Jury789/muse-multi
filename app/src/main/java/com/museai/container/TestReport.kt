@@ -252,6 +252,9 @@ object TestReport {
         // 1.3.7-bos: structured courier event log (stage codes
         // + app-generated wording only, never chat content).
         courierLogLines: List<String> = emptyList(),
+        // 1.4.0-bos: door-knock event log (clock, profile,
+        // event kind, wait state only — never chat content).
+        doorKnockLogLines: List<String> = emptyList(),
         progressPercent: Int? = null
     ): String = buildString {
         appendLine("Laporan Tes Muse Multi")
@@ -303,6 +306,14 @@ object TestReport {
             appendLine("- (belum ada log kurir)")
         } else {
             courierLogLines.forEach { appendLine("- $it") }
+        }
+        appendLine()
+        appendLine("Log ketukan pintu (waktu, profil, event, state):")
+        if (doorKnockLogLines.isEmpty()) {
+            appendLine("- (belum ada ketukan tercatat)")
+        } else {
+            DoorKnockLogic.boundedKnockLog(doorKnockLogLines)
+                .forEach { appendLine("- $it") }
         }
         appendLine()
         appendLine("Link hasil terekstrak (host+path, query disembunyikan):")

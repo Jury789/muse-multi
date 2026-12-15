@@ -112,11 +112,25 @@ object BossCourier {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    /** True when this reply was not dismissed via "Hapus antrean". */
+    /**
+     * True when this reply was not dismissed via "Hapus
+     * antrean". QC3 Major3: dismissed fingerprints persisted
+     * by 1.3.9-bos and earlier are the bare
+     * [replyFingerprint] (text+count hash, no "@identity"
+     * suffix — that suffix arrived with the 1.4.0 identity
+     * de-duplication), so an exact-match check against the
+     * new "hash@identity" fingerprint never matched a
+     * legacy dismissal and the cleared reply re-queued
+     * after the upgrade. The legacy form (everything before
+     * '@') is therefore checked too. A genuinely new reply
+     * still queues: different text or a higher replyCount
+     * changes the hash itself, identity or not.
+     */
     fun shouldQueueReply(
         fingerprint: String,
         dismissedFingerprints: Collection<String>
-    ): Boolean = fingerprint !in dismissedFingerprints
+    ): Boolean = fingerprint !in dismissedFingerprints &&
+        fingerprint.substringBefore('@') !in dismissedFingerprints
 
     /**
      * Merge newly dismissed fingerprints into the remembered list:

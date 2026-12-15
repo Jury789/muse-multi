@@ -13,6 +13,12 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+// Single source for the version shown in the app AND in
+// the APK file name (Ambri's Download folder filled with
+// muse-multi-debug-apk (2)-(10).zip, all identical names).
+val appVersionName = "1.4.0-bos"
+val versionedApkName = "muse-multi-$appVersionName.apk"
+
 android {
     namespace = "com.museai.container"
     compileSdk = 34
@@ -21,8 +27,8 @@ android {
         applicationId = "com.museai.container"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.3.9-bos"
+        versionCode = 14
+        versionName = appVersionName
     }
 
     signingConfigs {
@@ -93,4 +99,80 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+// 1.4.0-bos: the APK file itself carries the version
+// (muse-multi-1.4.0-bos.apk) instead of app-debug.apk, so
+// extracted builds in Ambri's Download folder are
+// distinguishable. Signing and applicationId are
+// untouched (versionCode 13 -> 14), so install-over
+// keeps working.
+//
+// Workflow caveat (honest): .github/workflows/android.yml
+// still uploads the hardcoded path
+// app/build/outputs/apk/debug/app-debug.apk under artifact
+// name muse-multi-debug-apk, so the artifact zip contains
+// app-debug.apk — not the versioned name. The versioned
+// APK only sits beside it in the build output. Until the
+// workflow path is changed, assembleDebug below also
+// writes the identical bytes as app-debug.apk so the
+// existing workflow keeps uploading instead of finding
+// no file.
+androidComponents {
+    // QC1 minor: debug variant only — a release build
+    // must not silently inherit the debug APK name.
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set(versionedApkName)
+        }
+    }
+}
+
+// QC4 minor: ONE owner for app-debug.apk. Previously a
+// separate copyDebugApkToLegacyName task and
+// assembleDebug both declared/wrote the same legacy APK
+// (overlapping outputs). The copy task is gone;
+// assembleDebug alone declares app-debug.apk as its
+// output and copies the versioned APK onto it in
+// doLast. The workflow runs assembleDebug, so the zip
+// still honestly contains app-debug.apk (identical
+// bytes to muse-multi-1.4.0-bos.apk beside it locally).
+tasks.named("assembleDebug") {
+    val debugApkDir = layout.buildDirectory
+        .dir("outputs/apk/debug").get().asFile
+    // QC2 minor: the doLast copy is part of this task's
+    // contract. Declaring the versioned APK as input and
+    // app-debug.apk as this task's only legacy output
+    // means a missing legacy APK (or a rebuilt versioned
+    // APK) makes assembleDebug out-of-date and reruns
+    // the copy — an UP-TO-DATE assemble can no longer
+    // skip it and leave the workflow with no
+    // app-debug.apk to upload. doFirst deletes any stale
+    // legacy APK, so a failed assemble leaves none.
+    inputs.file(
+        layout.buildDirectory.file(
+            "outputs/apk/debug/$versionedApkName"
+        )
+    )
+    outputs.file(
+        layout.buildDirectory.file(
+            "outputs/apk/debug/app-debug.apk"
+        )
+    )
+    doFirst {
+        java.io.File(debugApkDir, "app-debug.apk").delete()
+    }
+    doLast {
+        val versioned = java.io.File(debugApkDir, versionedApkName)
+        if (!versioned.exists()) {
+            throw GradleException(
+                "assembleDebug: $versionedApkName missing; " +
+                    "refusing to finish without app-debug.apk"
+            )
+        }
+        versioned.copyTo(
+            java.io.File(debugApkDir, "app-debug.apk"),
+            overwrite = true
+        )
+    }
 }

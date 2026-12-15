@@ -70,13 +70,17 @@ object MuseComposerJs {
     fun replyJs(): String = REPLY_TEMPLATE
 
     /**
-     * Stop-button generating probe, host-guarded (minor 6): a
-     * "Stop" button on some other site is not Muse generating.
-     * Wrong host returns false; callers pair it with replyJs()
-     * (also empty there), so a wrong-host page can neither
+     * Multi-signal generating probe (1.4.0-bos, see
+     * DoorKnockJs): Stop/Berhenti/Hentikan ID+EN buttons,
+     * aria-busy, progressbar, generating/streaming/typing
+     * indicators and activity status text, visible only.
+     * Host-guarded (minor 6): a "Stop" button on some
+     * other site is not Muse generating. Wrong host
+     * returns false; callers pair it with replyJs() (also
+     * empty there), so a wrong-host page can neither
      * prove a send nor settle a reply wait.
      */
-    fun generatingJs(): String = GENERATING_TEMPLATE
+    fun generatingJs(): String = DoorKnockJs.generatingJs(isBoss = false)
 
     // Typing only ever happens on the real Muse host (exact or
     // subdomain), never on a login/result-link page a profile
@@ -433,13 +437,6 @@ object MuseComposerJs {
           if(!nodes.length) return '';
           var last=nodes[nodes.length-1];
           return last.innerText ? last.innerText.trim() : '';
-        })()
-    """.trimIndent().replace("__HOST_GUARD__", HOST_GUARD_JS)
-
-    private val GENERATING_TEMPLATE = """
-        (function(){
-          if(!__HOST_GUARD__) return false;
-          return !!document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Berhenti" i], button[aria-label*="Hentikan" i], [data-testid="hatch-composer-stop-button"]');
         })()
     """.trimIndent().replace("__HOST_GUARD__", HOST_GUARD_JS)
 

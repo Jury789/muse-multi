@@ -182,7 +182,23 @@ class MuseWebViewManager {
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
     // Tahap 1 — Boss: full Gemini reply text (not the 140-char preview).
-    private val bossReplyCallbacks = mutableMapOf<String, (String, Int) -> Unit>()
+    private val bossReplyCallbacks =
+        mutableMapOf<String, (String, Int, String) -> Unit>()
+    // 1.4.0-bos "ketuk pintu": door-knock events from the
+    // driven page's MutationObserver (see DoorKnockJs).
+    // (token, kind, generating -1|0|1, replyLen, replyHash,
+    // taskVisible -1|0|1); signals only, never chat text.
+    private val doorKnockCallbacks = mutableMapOf<
+        String,
+        (String, String, Int, Int, String, Int) -> Unit
+        >()
+
+    fun setDoorKnockCallback(
+        accountId: String,
+        onDoorKnock: (String, String, Int, Int, String, Int) -> Unit
+    ) {
+        doorKnockCallbacks[accountId] = onDoorKnock
+    }
 
     fun setAccountEventCallbacks(
         accountId: String,
@@ -192,7 +208,8 @@ class MuseWebViewManager {
         onApprovalsUpdated: (Int) -> Unit,
         onScheduledTasksUpdated: (List<String>) -> Unit,
         // Tahap 1 — Boss only; ignored for Muse workers.
-        onBossReplyFull: (String, Int) -> Unit = { _, _ -> }
+        onBossReplyFull: (String, Int, String) -> Unit =
+            { _, _, _ -> }
     ) {
         identityCallbacks[accountId] = onIdentityDetected
         sessionStatusCallbacks[accountId] = onSessionStatus
@@ -456,6 +473,104 @@ class MuseWebViewManager {
             webView,
             ApprovalJs.clickJs(action, expectedFingerprint)
         ) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * 1.4.0-bos — install the door-knock MutationObserver
+     * in the driven page after a verified send. [token]
+     * identifies this wait (stale knocks/removes are
+     * ignored); [probe] is the head of the already-sent
+     * task, used only inside the page for taskVisible
+     * watchdog snapshots and never logged. Result code:
+     * INSTALLED / ALREADY / WRONG_HOST / NO_WEBVIEW.
+     */
+    fun installDoorKnock(
+        profileId: String,
+        isBoss: Boolean,
+        token: String,
+        probe: String,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("NO_WEBVIEW")
+            return
+        }
+        evalJs(
+            webView,
+            DoorKnockJs.installJs(
+                JSONObject.quote(token),
+                isBoss,
+                JSONObject.quote(probe)
+            )
+        ) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * 1.4.0-bos — rare watchdog snapshot (45s): reinstalls
+     * the observer when the page navigated/reloaded, then
+     * returns the snapshot JSON (see DoorKnockJs). Empty
+     * string when there is no warm WebView.
+     */
+    fun doorKnockSnapshot(
+        profileId: String,
+        isBoss: Boolean,
+        token: String,
+        probe: String,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("")
+            return
+        }
+        evalJs(
+            webView,
+            DoorKnockJs.snapshotJs(
+                JSONObject.quote(token),
+                isBoss,
+                JSONObject.quote(probe)
+            )
+        ) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * QC3 Major2 — pre-send reply snapshot (count + hash
+     * only, no observer install): captured before a worker
+     * task is sent as the evidence comparator for a fast
+     * reply / empty baseline. Empty string when there is
+     * no warm WebView; hostOk=0 in the JSON means wrong
+     * host and must be treated as unknown, not empty chat.
+     */
+    fun preSendReplySnapshot(
+        profileId: String,
+        isBoss: Boolean,
+        onResult: (String) -> Unit
+    ) {
+        val webView = cachedWebViews[profileId]
+        if (webView == null) {
+            onResult("")
+            return
+        }
+        evalJs(
+            webView,
+            DoorKnockJs.preSendSnapshotJs(isBoss)
+        ) { raw -> onResult(decodeJsString(raw)) }
+    }
+
+    /**
+     * 1.4.0-bos — disconnect the observer, but only when
+     * [token] still owns it (JS-side token guard), so a
+     * finishing wait can never tear down a newer wait's
+     * observer. Fire-and-forget: cleanup must also work
+     * from a cancelled coroutine's finally.
+     */
+    fun removeDoorKnock(profileId: String, token: String) {
+        val webView = cachedWebViews[profileId] ?: return
+        evalJs(
+            webView,
+            DoorKnockJs.removeJs(JSONObject.quote(token))
+        ) { }
     }
 
     /**
@@ -927,6 +1042,7 @@ class MuseWebViewManager {
         approvalsCallbacks.remove(profileId)
         scheduledTasksCallbacks.remove(profileId)
         bossReplyCallbacks.remove(profileId)
+        doorKnockCallbacks.remove(profileId)
         pageLoading.remove(profileId)
     }
 
@@ -1056,10 +1172,49 @@ class MuseWebViewManager {
 
         /** Tahap 1 — Boss: full Gemini reply text, called by GEMINI_OBSERVER_JS. */
         @JavascriptInterface
-        fun onBossReplyFull(fullText: String, replyCount: Int) {
+        fun onBossReplyFull(
+            fullText: String,
+            replyCount: Int,
+            identityHash: String
+        ) {
             val clean = fullText.trim()
             if (clean.isEmpty()) return
-            postToWebView { bossReplyCallbacks[accountId]?.invoke(clean, replyCount) }
+            // QC2-2: identityHash is a len:hex hash of the
+            // preceding user message (never its text), the
+            // stable position identity for de-duplication.
+            val identity = identityHash.trim().take(64)
+            postToWebView {
+                bossReplyCallbacks[accountId]
+                    ?.invoke(clean, replyCount, identity)
+            }
+        }
+
+        /**
+         * 1.4.0-bos — door knock from DoorKnockJs observer.
+         * QC1 minor: an empty token from the page is
+         * rejected here — renderer-gone wakes waits via a
+         * separate internal path, never an empty-token
+         * knock a page script could forge.
+         */
+        @JavascriptInterface
+        fun onDoorKnock(
+            token: String,
+            kind: String,
+            generating: Int,
+            replyLen: Int,
+            replyHash: String,
+            taskVisible: Int
+        ) {
+            if (token.isBlank() || kind.isBlank()) return
+            postToWebView {
+                doorKnockCallbacks[accountId]?.invoke(
+                    token, kind,
+                    generating.coerceIn(-1, 1),
+                    replyLen.coerceAtLeast(0),
+                    replyHash.take(64),
+                    taskVisible.coerceIn(-1, 1)
+                )
+            }
         }
 
         @JavascriptInterface
@@ -1134,99 +1289,28 @@ class MuseWebViewManager {
 
 
 
-        // UNVERIFIED-LIVE: Gemini stop-button aria-label not confirmed
-        // from a live page; the courier also requires the reply text to
-        // be stable across two polls, so a missed stop button alone
-        // cannot mark a half-written reply as finished.
+        // 1.4.0-bos: multi-signal generating probe (Stop/
+        // Berhenti/Hentikan ID+EN, aria-busy, progressbar,
+        // generating/streaming/typing indicators, activity
+        // status text), shared with the door-knock observer
+        // in DoorKnockJs. UNVERIFIED-LIVE selectors; reply
+        // stability is still required before settling, so a
+        // missed signal alone cannot finish a half reply,
+        // and a false signal is capped by the hard limit.
         private val GEMINI_IS_GENERATING_JS =
-            "(function(){if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com'))return null;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
+            DoorKnockJs.generatingJs(isBoss = true)
 
         /**
-         * Tahap 1 — Gemini reply observer. Mirrors the Muse extended
-         * observer pattern in USAGE_OBSERVER_JS, but only reads the
-         * latest model response and reports its FULL text (not a
-         * 140-char preview) to MuseContainerBridge.onBossReplyFull.
-         * It fires at most once per text change, debounced 1.5s.
-         *
-         * It does NOT baseline away a reply that finishes quickly:
-         * the 2.5s settle only delays the first emit, it never sets
-         * the "last seen" text, so a reply that finished within
-         * 2.5s is still emitted (once) when the page settles, and a
-         * pre-existing TUGAS reply is emitted when the Boss WebView
-         * opens. The last-key guard (text + response-node count)
-         * prevents re-emitting the same reply repeatedly while
-         * still emitting a new reply with identical text. It
-         * never sends anything and never
-         * forwards casual chat.
+         * Tahap 1 — Gemini reply observer: full latest
+         * model response to onBossReplyFull after 4s quiet
+         * + not-generating, pre-existing reply emitted once
+         * on open, identity = preceding user message
+         * (QC3 Major1). The JS lives in DoorKnockJs
+         * (geminiObserverJs) so its contract is unit-
+         * testable; see there for the full rationale.
          */
-        private val GEMINI_OBSERVER_JS = """
-            (function() {
-              if (!(location.hostname === 'gemini.google.com' || location.hostname.slice(-18) === '.gemini.google.com')) return;
-              if (window.__geminiBossObserverInstalled) return;
-              window.__geminiBossObserverInstalled = true;
-              window.__geminiBossLastKey = '';
-              window.__geminiBossSettled = false;
-              var timer = null;
-              function maybeEmit() {
-                if (!window.__geminiBossSettled) return;
-                var nodes;
-                try {
-                  nodes = document.querySelectorAll('model-response');
-                  if (!nodes.length) {
-                    nodes = document.querySelectorAll('message-content');
-                  }
-                  if (!nodes.length) {
-                    nodes = document.querySelectorAll('.model-response-text');
-                  }
-                } catch (e) { return; }
-                if (!nodes.length) return;
-                var last = nodes[nodes.length - 1];
-                var text = last && last.innerText ? last.innerText.trim() : '';
-                if (!text) return;
-                // Key includes the response-node count so a NEW
-                // reply with identical text still emits (its
-                // count is higher), while re-emitting the same
-                // pre-existing reply after a restart does not
-                // queue twice — the app also checks the persisted
-                // dismissed fingerprint for that case.
-                var key = nodes.length + '\n' + text;
-                if (key === window.__geminiBossLastKey) return;
-                window.__geminiBossLastKey = key;
-                if (window.MuseContainerBridge && window.MuseContainerBridge.onBossReplyFull) {
-                  window.MuseContainerBridge.onBossReplyFull(text, nodes.length);
-                }
-              }
-              function attachObserver() {
-                // Heat fix (1.3.2-bos): observe the document
-                // itself, not body. Body/html replacements are
-                // childList mutations under the document, so this
-                // observer survives SPA swaps by itself and the
-                // old 2s setInterval re-attach wake-up is gone.
-                // Emitting still happens only via the debounced
-                // path (1.5s of quiet) and the 2.5s settle emit
-                // below — never mid-stream.
-                var target = document;
-                if (!target) return;
-                if (window.__geminiBossObserverTarget === target && window.__geminiBossObserver) return;
-                if (window.__geminiBossObserver) { try { window.__geminiBossObserver.disconnect(); } catch (e) {} }
-                var observer = new MutationObserver(function() {
-                  if (timer) clearTimeout(timer);
-                  timer = setTimeout(maybeEmit, 1500);
-                });
-                observer.observe(target, { childList: true, subtree: true, characterData: true });
-                window.__geminiBossObserver = observer;
-                window.__geminiBossObserverTarget = target;
-              }
-              setTimeout(function() {
-                window.__geminiBossSettled = true;
-                // Emit the pre-existing reply (e.g. a TUGAS reply
-                // written before this WebView opened) once, instead
-                // of baselining it away.
-                maybeEmit();
-              }, 2500);
-              attachObserver();
-            })();
-        """.trimIndent()
+        private val GEMINI_OBSERVER_JS =
+            DoorKnockJs.geminiObserverJs()
 
         private val USAGE_OBSERVER_JS = """
             (function() {

@@ -335,12 +335,17 @@ object CourierLogic {
     }
 
     /**
-     * Whether the Boss reply is settled enough to act on:
-     * evidence the reply arrived (text changed from baseline,
-     * OR a fresh QC verdict, OR new queued tasks — a verdict
-     * identical to the previous reply, or already on screen
-     * when a background watch resumes, must still finish),
-     * text stable across polls, and generating clearly off.
+     * Whether the Boss reply is settled enough to act on.
+     * A fresh QC verdict or newly queued tasks settle on
+     * their own (QC4 minor): both only land via the
+     * Gemini observer emit, which is already gated on
+     * generating=false plus 4s of DOM quiet, so the
+     * landed evidence is itself the stable/not-generating
+     * proof. Requiring native stable/not-generating polls
+     * on top let a fatal confirm decision (page unreadable
+     * after the reply landed) beat a verdict/queue already
+     * on home. A mere text change from baseline still
+     * needs stable polls and generating clearly off.
      */
     fun bossWatchSettled(
         replyChanged: Boolean,
@@ -349,6 +354,7 @@ object CourierLogic {
         stableReplyPolls: Int,
         notGeneratingPolls: Int
     ): Boolean =
-        (replyChanged || verdictFresh || newPending > 0) &&
-            stableReplyPolls >= 3 && notGeneratingPolls >= 2
+        verdictFresh || newPending > 0 ||
+            (replyChanged && stableReplyPolls >= 3 &&
+                notGeneratingPolls >= 2)
 }

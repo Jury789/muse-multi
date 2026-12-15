@@ -57,6 +57,7 @@ import com.museai.container.ui.MuseVaultTheme
 import com.museai.container.ui.WebViewWorkspaceScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -83,6 +84,19 @@ private const val KEY_COMPLETED_TASKS = "completed_courier_tasks"
 private const val KEY_COMPLETED_SOURCES = "completed_source_fingerprints"
 private const val KEY_PENDING_WATCH_QC = "pending_boss_watch_qc"
 private const val KEY_PENDING_WATCH_AT = "pending_boss_watch_at"
+// 1.4.0-bos: count-free text hashes of Boss replies whose
+// TUGAS were already queued, so an observer re-emit with a
+// changed model-response node count (or after a restart)
+// can never queue the same revision task twice.
+private const val KEY_PROCESSED_REPLY_TEXT_HASHES =
+    "processed_reply_text_hashes"
+// QC2-2: Boss send sequence (proof a new prompt/summary
+// was sent since a reply was seen) + the last verdict
+// reply identity kept separately from the 50-entry
+// processed set, so eviction can never resurrect an old
+// verdict as NEW.
+private const val KEY_BOSS_SEND_SEQUENCE = "boss_send_sequence"
+private const val KEY_LAST_VERDICT_REPLY = "last_verdict_reply"
 
 class MainActivity : ComponentActivity() {
     private lateinit var accountRepository: AccountRepository
@@ -230,6 +244,80 @@ class MainActivity : ComponentActivity() {
     // no card and no recorded cause). App-generated wording and
     // stage/result codes only; never chat content.
     private val courierEventLog = mutableListOf<String>()
+    // 1.4.0-bos "ketuk pintu": bounded door-knock log for
+    // Salin Laporan Tes (clock, profile, event, state;
+    // never chat content) + the wake routing from the JS
+    // bridge to the one active wait/watch per profile.
+    private val doorKnockLog = mutableListOf<String>()
+    private var doorKnockSequence = 0
+    /**
+     * QC1 M4: one wait/watch wake registration, identified
+     * by its knock token. Cleanup is identity-checked so
+     * a cancelled/superseded watch removes only its own
+     * wake/observer/channel, never a newer watch's.
+     * Renderer-gone is a separate internal callback — it
+     * never travels as an empty-token page knock.
+     */
+    private class DoorKnockWakeRegistration(
+        val token: String,
+        val wake: (DoorKnockLogic.KnockEvent) -> Unit,
+        val rendererGone: () -> Unit
+    )
+
+    private val doorKnockWake = mutableMapOf<
+        String,
+        DoorKnockWakeRegistration
+        >()
+
+    private fun registerDoorKnockWake(
+        profileId: String,
+        token: String,
+        channel: Channel<DoorKnockLogic.KnockEvent>
+    ) {
+        doorKnockWake[profileId] = DoorKnockWakeRegistration(
+            token = token,
+            wake = { event -> channel.trySend(event) },
+            rendererGone = {
+                channel.trySend(
+                    DoorKnockLogic.KnockEvent(
+                        kind = DoorKnockLogic.KnockKind
+                            .RENDERER_GONE
+                    )
+                )
+            }
+        )
+    }
+
+    /** Remove only if [token] still owns the registration. */
+    private fun unregisterDoorKnockWake(
+        profileId: String,
+        token: String
+    ) {
+        if (doorKnockWake[profileId]?.token == token) {
+            doorKnockWake.remove(profileId)
+        }
+    }
+    private var lastWorkerWaitFailureCode = ""
+    private var lastWorkerWaitFailureMessage = ""
+    private val processedBossReplyTextHashes =
+        linkedSetOf<String>()
+    // QC1 M7: highest replyCount seen per processed text
+    // hash (verdict-only/dismissed included), so a re-emit
+    // with a changed node count is never fresh while a
+    // genuinely new identical reply (higher count) is.
+    private val processedBossReplySeen =
+        linkedMapOf<String, DoorKnockLogic.SeenBossReply>()
+    // QC2-2: incremented on every verified/ambiguous Boss
+    // prompt or summary send, persisted so the comparison
+    // against a seen reply survives restart.
+    private var bossSendSequence: Long = 0L
+    // QC2-2: last verdict reply (hash + seen identity),
+    // stored apart from the evicting 50-entry processed
+    // set and persisted; an evicted verdict re-emit is
+    // still classified against this, never NEW.
+    private var lastVerdictReplyHash: String = ""
+    private var lastVerdictReplySeen:
+        DoorKnockLogic.SeenBossReply? = null
     private var courierLogStartedAtMs: Long = 0L
     private var lastCourierStopReason: String = ""
     private var lastCourierExceptionName: String? = null
@@ -409,6 +497,28 @@ class MainActivity : ComponentActivity() {
 
         accountRepository = AccountRepository(this)
         dismissedBossReplyFingerprints = loadDismissedBossReplyFingerprints()
+        loadProcessedBossReplyTextHashes().forEach { line ->
+            DoorKnockLogic.decodeSeenBossReply(line)
+                ?.let { (hash, seen) ->
+                    processedBossReplyTextHashes += hash
+                    processedBossReplySeen[hash] = seen
+                }
+        }
+        runCatching {
+            val prefs = getSharedPreferences(
+                BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+            )
+            bossSendSequence =
+                prefs.getLong(KEY_BOSS_SEND_SEQUENCE, 0L)
+            prefs.getString(KEY_LAST_VERDICT_REPLY, null)
+                ?.let { line ->
+                    DoorKnockLogic.decodeSeenBossReply(line)
+                        ?.let { (hash, seen) ->
+                            lastVerdictReplyHash = hash
+                            lastVerdictReplySeen = seen
+                        }
+                }
+        }
         loadPersistedCourierMemory()
         // Resume a Boss-reply watch interrupted by process
         // death in background (30-minute expiry).
@@ -794,6 +904,12 @@ class MainActivity : ComponentActivity() {
         // a later stage; a post-send death is never lost just
         // because recreation was still within the bound.
         rendererGoneThisRun += account.id
+        // 1.4.0-bos: wake an event-driven wait/watch on
+        // this profile immediately instead of letting it
+        // sleep until the next 45s watchdog. QC1 minor:
+        // internal renderer-gone path, separate from page
+        // knocks (empty page tokens are rejected).
+        doorKnockWake[account.id]?.rendererGone?.invoke()
         if (activeAccountId == account.id) {
             webViewRenderEpoch++
             return
@@ -842,7 +958,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.3.9-bos"
+        }.getOrNull() ?: "1.4.0-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -911,6 +1027,7 @@ class MainActivity : ComponentActivity() {
                     emptyList()
                 },
             progressPercent = panel?.progressPercent,
+            doorKnockLogLines = doorKnockLog.toList(),
             approvalLines = approvalCards.values.map { card ->
                 "${card.accountLabel}: situs " +
                     card.site.ifBlank { "(tidak terbaca)" } +
@@ -1312,15 +1429,154 @@ class MainActivity : ComponentActivity() {
             .coerceAtLeast(0L)
         courierEventLog += "+${atSeconds}s " +
             event.replace(Regex("\\s+"), " ").take(160)
-        while (courierEventLog.size > 40) courierEventLog.removeAt(0)
+        // QC1 minor: evict routine lines before FGS /
+        // failure / verdict lines.
+        val bounded = DoorKnockLogic.boundedCourierLog(
+            courierEventLog.toList(), maxLines = 40
+        )
+        courierEventLog.clear()
+        courierEventLog.addAll(bounded)
     }
 
     private fun resetCourierLog() {
         courierEventLog.clear()
+        doorKnockLog.clear()
+        lastWorkerWaitFailureCode = ""
+        lastWorkerWaitFailureMessage = ""
         courierLogStartedAtMs = SystemClock.elapsedRealtime()
         lastCourierStopReason = ""
         lastCourierExceptionName = null
     }
+
+    /** Wall clock HH:MM:SS for an elapsedRealtime instant. */
+    private fun clockTextForElapsed(elapsedMs: Long): String {
+        val wallMs = System.currentTimeMillis() -
+            (SystemClock.elapsedRealtime() - elapsedMs)
+        return SimpleDateFormat("HH:mm:ss", Locale.US)
+            .format(Date(wallMs))
+    }
+
+    /**
+     * 1.4.0-bos: one bounded knock-log line (clock,
+     * profile, event, state). Signals only — the knock
+     * event carries no chat content by construction.
+     */
+    private fun logDoorKnock(
+        profileLabel: String,
+        event: DoorKnockLogic.KnockEvent,
+        state: DoorKnockLogic.State
+    ) {
+        // Generic activity wakes approval checks but would
+        // flood the bounded log and push real movement out.
+        if (event.kind ==
+            DoorKnockLogic.KnockKind.ACTIVITY
+        ) {
+            return
+        }
+        doorKnockLog += DoorKnockLogic.knockLogLine(
+            clock = clockTextForElapsed(
+                SystemClock.elapsedRealtime()
+            ),
+            profileLabel = profileLabel,
+            kind = event.kind,
+            waitState = state.waitState
+        )
+        while (doorKnockLog.size >
+            DoorKnockLogic.MAX_KNOCK_LOG_LINES
+        ) {
+            doorKnockLog.removeAt(0)
+        }
+    }
+
+    private suspend fun installDoorKnockSuspend(
+        profileId: String,
+        isBoss: Boolean,
+        token: String,
+        probe: String
+    ): String = withTimeoutOrNull(5_000L) {
+        suspendCancellableCoroutine { cont ->
+            webViewManager.installDoorKnock(
+                profileId, isBoss, token, probe
+            ) { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+        }
+    } ?: "TIMEOUT"
+
+    private suspend fun doorKnockSnapshotSuspend(
+        profileId: String,
+        isBoss: Boolean,
+        token: String,
+        probe: String
+    ): JSONObject? {
+        val jsonText = withTimeoutOrNull(5_000L) {
+            suspendCancellableCoroutine { cont ->
+                webViewManager.doorKnockSnapshot(
+                    profileId, isBoss, token, probe
+                ) { json ->
+                    if (cont.isActive) cont.resume(json)
+                }
+            }
+        } ?: return null
+        if (jsonText.isBlank()) return null
+        return runCatching { JSONObject(jsonText) }.getOrNull()
+    }
+
+    /**
+     * QC3 Major2: pre-send reply count/hash snapshot.
+     * Returns (count, hash); (-1, "") = unknown (timeout,
+     * no WebView, or wrong host hostOk=0 — never read as
+     * an empty chat). Bounded 3s: a healthy page answers
+     * in milliseconds and the send itself is next.
+     */
+    private suspend fun preSendReplySnapshotSuspend(
+        profileId: String,
+        isBoss: Boolean
+    ): Pair<Int, String> {
+        val jsonText = withTimeoutOrNull(3_000L) {
+            suspendCancellableCoroutine { cont ->
+                webViewManager.preSendReplySnapshot(
+                    profileId, isBoss
+                ) { json ->
+                    if (cont.isActive) cont.resume(json)
+                }
+            }
+        } ?: return -1 to ""
+        if (jsonText.isBlank()) return -1 to ""
+        val snapshot = runCatching {
+            JSONObject(jsonText)
+        }.getOrNull() ?: return -1 to ""
+        if (snapshot.optInt("hostOk", 0) != 1) return -1 to ""
+        val count = snapshot.optInt("replyCount", -1)
+        if (count < 0) return -1 to ""
+        return count to snapshot.optString("replyHash")
+    }
+
+    /** Snapshot JSON -> knock event (watchdog synthesis). */
+    private fun knockEventFromSnapshot(
+        kind: DoorKnockLogic.KnockKind,
+        snapshot: JSONObject,
+        replyChanged: Boolean
+    ): DoorKnockLogic.KnockEvent = DoorKnockLogic.KnockEvent(
+        kind = kind,
+        generating = when (snapshot.optInt("generating", -1)) {
+            1 -> true
+            0 -> false
+            else -> null
+        },
+        replyChanged = replyChanged,
+        taskVisible = when (snapshot.optInt("taskVisible", -1)) {
+            1 -> true
+            0 -> false
+            else -> null
+        },
+        replyHash = snapshot.optString("replyHash"),
+        replyLen = snapshot.optInt("replyLen", 0),
+        // QC2-1: absent on old snapshots = unknown (-1),
+        // never evidence by itself.
+        replyCount = snapshot.optInt("replyCount", -1)
+            .takeIf { it >= 0 }
+    )
 
     private fun updateCourierUiState(
         stage: CourierStage,
@@ -1330,7 +1586,11 @@ class MainActivity : ComponentActivity() {
         running: Boolean = true,
         canCancel: Boolean = true,
         progressPercentOverride: Int? = null,
-        progressLabelOverride: String? = null
+        progressLabelOverride: String? = null,
+        // 1.4.0-bos: knock panel refreshes (last-movement
+        // clock) must not flood the bounded courier log;
+        // the knock itself is in the door-knock log.
+        logEvent: Boolean = true
     ) {
         val previous = courierUiState
         val rawPercent = progressPercentOverride ?: CourierLogic
@@ -1350,9 +1610,11 @@ class MainActivity : ComponentActivity() {
         } else {
             maxOf(rawPercent, previous?.progressPercent ?: 0)
         }
-        logCourierEvent(
-            "STAGE ${stage.name} $percent% — $message"
-        )
+        if (logEvent) {
+            logCourierEvent(
+                "STAGE ${stage.name} $percent% — $message"
+            )
+        }
         courierUiState = CourierUiState(
             stage = stage,
             message = message,
@@ -1403,7 +1665,8 @@ class MainActivity : ComponentActivity() {
         index: Int,
         status: CourierTaskStatus,
         detail: String = "",
-        workerLabel: String? = null
+        workerLabel: String? = null,
+        logEvent: Boolean = true
     ) {
         val previous = courierUiState ?: return
         val updatedTasks = previous.tasks.mapIndexed { i, task ->
@@ -1419,7 +1682,7 @@ class MainActivity : ComponentActivity() {
         }
         courierUiState = previous.copy(tasks = updatedTasks)
         val task = updatedTasks.getOrNull(index)
-        if (task != null) {
+        if (task != null && logEvent) {
             logCourierEvent(
                 "TASK ${task.workerLabel} ${task.status.name}" +
                     if (task.detail.isNotBlank()) {
@@ -1436,8 +1699,13 @@ class MainActivity : ComponentActivity() {
      * delivered prompt/template ([qcPhase]=false, progress
      * 10 -> 30 -> 40) or courier summary ([qcPhase]=true,
      * progress 95 -> 100 on LOLOS) until Gemini's reply queues
-     * TUGAS / lands a verdict / clearly settles. Bounded at
-     * 10 minutes; background and panel cancel end it with an
+     * TUGAS / lands a verdict / clearly settles.
+     * 1.4.0-bos: event-driven ("ketuk pintu") — a
+     * MutationObserver in the Gemini page knocks on
+     * generating/reply changes and the existing Boss-reply
+     * observer queues TUGAS/verdict; a 45s watchdog
+     * re-snapshots and applies 10m silence / 20m hard
+     * limits. Background and panel cancel end it with an
      * honest panel message, never silently.
      */
     private fun maybeResumePendingBossWatch() {
@@ -1522,8 +1790,28 @@ class MainActivity : ComponentActivity() {
             var lastReplyHash: String? = null
             var stableReplyPolls = 0
             var replyChanged = false
-            var unknownPolls = 0
+            var unknownSinceMs = 0L
             var awayPausedMs = 0L
+            // 1.4.0-bos door-knock state for this watch.
+            val knockToken = "dk-${++doorKnockSequence}-" +
+                "e${webViewManager.rendererEpoch(boss.id)}"
+            val knockEpochAtStart =
+                webViewManager.rendererEpoch(boss.id)
+            val knockChannel =
+                Channel<DoorKnockLogic.KnockEvent>(
+                    Channel.UNLIMITED
+                )
+            var knockState = DoorKnockLogic.initial(watchStartMs)
+            var nextWatchdogAtMs = watchStartMs +
+                DoorKnockLogic.WATCHDOG_INTERVAL_MS
+            var lastKnockPanelAtMs = 0L
+            var watchFailureMessage = ""
+            registerDoorKnockWake(boss.id, knockToken, knockChannel)
+            var bossConfirmFailures = 0
+            var bossConfirmFailFirstAtMs = 0L
+            var bossConfirmFatal:
+                DoorKnockLogic.Decision? = null
+            var lastAwayFgsSyncMs = 0L
             fun replySettled(
                 verdictFresh: Boolean = false,
                 newPending: Int = 0
@@ -1532,18 +1820,131 @@ class MainActivity : ComponentActivity() {
                 verdictFresh = verdictFresh,
                 newPending = newPending,
                 stableReplyPolls = stableReplyPolls,
-                // Page died after evidence landed: 15 unknown
-                // polls + stable text also settles, instead of
-                // a false 10-minute FAILED.
-                notGeneratingPolls = if (unknownPolls >= 15) {
+                // Page died after evidence landed: unknown
+                // state for 45s + stable text also settles,
+                // instead of a false FAILED. A REPLY_STABLE
+                // knock or a 45s-unchanged watchdog hash
+                // sets stable/not-generating directly.
+                notGeneratingPolls = if (unknownSinceMs > 0L &&
+                    SystemClock.elapsedRealtime() -
+                        unknownSinceMs >= 45_000L
+                ) {
                     maxOf(notGeneratingPolls, 2)
                 } else {
                     notGeneratingPolls
                 }
             )
+            fun announceWriting() {
+                if (announcedWriting) return
+                announcedWriting = true
+                setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
+                updateCourierUiState(
+                    stage = CourierStage.WAITING_BOSS_REPLY,
+                    message = if (qcPhase) {
+                        "Gemini sedang QC hasil pekerja — " +
+                            "pantau dari beranda."
+                    } else {
+                        "Gemini sedang menulis tugas — " +
+                            "antrean akan muncul otomatis " +
+                            "di beranda."
+                    },
+                    activeAccount = boss,
+                    progressPercentOverride =
+                        if (qcPhase) 95 else 30
+                )
+            }
+            // QC3 Minor2: ONE confirm-failure counter for
+            // both the REPLY_STABLE knock confirm and the
+            // 45s watchdog confirm. Previously only stable-
+            // knock failures counted toward the fatal
+            // decision, so a page whose stable knock never
+            // arrives (generating probe stuck unknown, JS
+            // stable timer now bounded) looped to the hard
+            // cap. Unsettle + 45s watchdog backoff, never
+            // tight retry; repeated failures end with the
+            // named decision (same thresholds as the worker
+            // confirm). A readable watchdog / confirmed
+            // stable knock resets the counter.
+            // QC4 minor: fresh verdict / newly queued
+            // tasks mean the Boss reply already landed;
+            // that evidence outranks any confirm failure.
+            fun bossEvidenceLandedNow(): Boolean =
+                DoorKnockLogic.bossEvidenceLanded(
+                    qcPhase = qcPhase,
+                    verdictFresh = qcPhase &&
+                        lastBossQcVerdictAtMs >
+                        baselineVerdictAt,
+                    newPending = (bossPendingTasks.size -
+                        baselinePending).coerceAtLeast(0)
+                )
+            fun noteBossConfirmFailure(source: String) {
+                // QC4 minor: never count a confirm failure
+                // once verdict/queue evidence landed, and
+                // never reset the stable polls settlement
+                // needs — clear any earlier fatal instead.
+                if (bossEvidenceLandedNow()) {
+                    bossConfirmFailures = 0
+                    bossConfirmFailFirstAtMs = 0L
+                    bossConfirmFatal = null
+                    logCourierEvent(
+                        "WATCH_CONFIRM_EVIDENCE_LANDED source=" +
+                            source
+                    )
+                    return
+                }
+                val failNowMs = SystemClock.elapsedRealtime()
+                if (bossConfirmFailures == 0) {
+                    bossConfirmFailFirstAtMs = failNowMs
+                }
+                bossConfirmFailures++
+                knockState = DoorKnockLogic.unsettled(knockState)
+                stableReplyPolls = 0
+                nextWatchdogAtMs = maxOf(
+                    nextWatchdogAtMs,
+                    failNowMs +
+                        DoorKnockLogic.WATCHDOG_INTERVAL_MS
+                )
+                bossConfirmFatal = DoorKnockLogic
+                    .confirmFailureDecision(
+                        reason = DoorKnockLogic
+                            .ConfirmFailure.READ_FAILED,
+                        consecutiveFailures =
+                            bossConfirmFailures,
+                        spanMs = failNowMs -
+                            bossConfirmFailFirstAtMs
+                    )
+                logCourierEvent(
+                    "WATCH_CONFIRM_FAIL source=" + source +
+                        " n=" + bossConfirmFailures +
+                        " backoff45s"
+                )
+            }
             try {
+                val installResult = installDoorKnockSuspend(
+                    boss.id, isBoss = true,
+                    token = knockToken, probe = ""
+                )
+                logCourierEvent(
+                    "WATCH_KNOCK_INSTALL $installResult"
+                )
+                doorKnockSnapshotSuspend(
+                    boss.id, isBoss = true,
+                    token = knockToken, probe = ""
+                )?.let { snapshot ->
+                    val event = knockEventFromSnapshot(
+                        DoorKnockLogic.KnockKind.INSTALLED,
+                        snapshot,
+                        replyChanged = false
+                    )
+                    knockState = DoorKnockLogic.onEvent(
+                        knockState, event,
+                        SystemClock.elapsedRealtime()
+                    )
+                    logDoorKnock(boss.label, event, knockState)
+                }
                 while (SystemClock.elapsedRealtime() -
-                    watchStartMs - awayPausedMs < 600_000L
+                    watchStartMs - awayPausedMs <
+                    DoorKnockLogic.BOSS_HARD_LIMIT_MS
                 ) {
                     if (!isAppForeground) break
                     // Ambri opened a worker profile: Boss page
@@ -1554,40 +1955,359 @@ class MainActivity : ComponentActivity() {
                     ) {
                         if (awayPausedMs >= 1_800_000L) {
                             pendingBossWatchQc = qcPhase
-                            logCourierEvent("WATCH_AWAY_CAP")
+                            // Honest bound: away pause can
+                            // extend the 20m hard cap by at
+                            // most +30m, then the watch is
+                            // parked for resume, not endless.
+                            logCourierEvent(
+                                "WATCH_AWAY_CAP awayMin=" +
+                                    (awayPausedMs / 60_000L) +
+                                    " hardCapPlusMax30m"
+                            )
                             break
                         }
-                        syncForegroundService()
-                        delay(2_000L)
-                        awayPausedMs += 2_000L
+                        // QC1 minor: away poll 5s (was 2s),
+                        // FGS sync throttled to 15s; paused
+                        // time measured, not assumed.
+                        val awayNowMs =
+                            SystemClock.elapsedRealtime()
+                        if (awayNowMs - lastAwayFgsSyncMs >=
+                            15_000L
+                        ) {
+                            lastAwayFgsSyncMs = awayNowMs
+                            syncForegroundService()
+                        }
+                        val awayStartMs =
+                            SystemClock.elapsedRealtime()
+                        delay(5_000L)
+                        val awayMs =
+                            SystemClock.elapsedRealtime() -
+                                awayStartMs
+                        awayPausedMs += awayMs
+                        // Away time is not Gemini silence.
+                        knockState = DoorKnockLogic
+                            .shiftForApproval(knockState, awayMs)
+                        nextWatchdogAtMs += awayMs
                         continue
                     }
                     if (generation != bossReplyWatchGeneration) {
                         break
                     }
-                    val reply = readReplyOrNullSuspend(
-                        boss.id, isBoss = true, timeoutMs = 2_000L
+                    // 1.4.0-bos: silence/hard decision before
+                    // sleeping on the knock channel. Gemini
+                    // generating does not extend silence: a
+                    // writing reply changes its text, so 10
+                    // quiet minutes means stuck.
+                    val decisionNowMs =
+                        SystemClock.elapsedRealtime()
+                    val decision = DoorKnockLogic.decide(
+                        state = knockState,
+                        nowMs = decisionNowMs,
+                        silenceLimitMs =
+                            DoorKnockLogic.BOSS_SILENCE_LIMIT_MS,
+                        hardLimitMs =
+                            DoorKnockLogic.BOSS_HARD_LIMIT_MS,
+                        generatingExtendsSilence = false
                     )
-                    if (reply != null) {
-                        val hash = BossCourier.replyFingerprint(
-                            reply.length.toString() + ":" +
-                                reply.takeLast(2_000)
+                    if (decision !=
+                        DoorKnockLogic.Decision.CONTINUE &&
+                        decision !=
+                        DoorKnockLogic.Decision.SETTLED
+                    ) {
+                        watchFailureMessage =
+                            DoorKnockLogic.failureMessage(
+                                decision, "Gemini"
+                            )
+                        logCourierEvent(
+                            "WATCH_KNOCK_FAIL " +
+                                DoorKnockLogic.failureCode(decision)
                         )
-                        if (baselineReplyHash == null) {
-                            baselineReplyHash = hash
-                            lastReplyHash = hash
-                        } else if (hash == lastReplyHash) {
-                            stableReplyPolls++
-                        } else {
-                            lastReplyHash = hash
-                            stableReplyPolls = 0
-                            if (hash != baselineReplyHash) {
-                                replyChanged = true
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.IDLE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.FAILED,
+                            message = watchFailureMessage +
+                                if (bossPendingTasks.isNotEmpty()) {
+                                    " Total antrean " +
+                                        "${bossPendingTasks.size} " +
+                                        "tugas tetap ada di beranda."
+                                } else {
+                                    ""
+                                },
+                            activeAccount = boss,
+                            running = false
+                        )
+                        finished = true
+                        break
+                    }
+                    val waitMs = minOf(
+                        nextWatchdogAtMs - decisionNowMs,
+                        DoorKnockLogic.msUntilDecision(
+                            state = knockState,
+                            nowMs = decisionNowMs,
+                            silenceLimitMs =
+                                DoorKnockLogic
+                                    .BOSS_SILENCE_LIMIT_MS,
+                            hardLimitMs =
+                                DoorKnockLogic.BOSS_HARD_LIMIT_MS,
+                            generatingExtendsSilence = false
+                        )
+                    ).coerceIn(
+                        250L,
+                        DoorKnockLogic.WATCHDOG_INTERVAL_MS
+                    )
+                    val knockEvent = withTimeoutOrNull(waitMs) {
+                        knockChannel.receive()
+                    }
+                    var generating: Boolean? =
+                        knockEvent?.generating
+                    if (knockEvent == null) {
+                        nextWatchdogAtMs =
+                            SystemClock.elapsedRealtime() +
+                                DoorKnockLogic.WATCHDOG_INTERVAL_MS
+                        syncForegroundService()
+                        var snapshotSeen = false
+                        doorKnockSnapshotSuspend(
+                            boss.id, isBoss = true,
+                            token = knockToken, probe = ""
+                        )?.let { snapshot ->
+                            snapshotSeen = true
+                            // QC4 minor: snapshot hash change
+                            // is a reply change — feed the
+                            // silence clock even when the
+                            // observer knock was missed.
+                            val event = knockEventFromSnapshot(
+                                DoorKnockLogic.KnockKind.WATCHDOG,
+                                snapshot,
+                                replyChanged = DoorKnockLogic
+                                    .watchdogReplyChanged(
+                                        knockState.lastReplyHash,
+                                        snapshot.optString(
+                                            "replyHash"
+                                        )
+                                    )
+                            )
+                            knockState = DoorKnockLogic.onEvent(
+                                knockState, event,
+                                SystemClock.elapsedRealtime()
+                            )
+                            logDoorKnock(
+                                boss.label, event, knockState
+                            )
+                            generating = event.generating
+                        }
+                        val reply = readReplyOrNullSuspend(
+                            boss.id, isBoss = true,
+                            timeoutMs = 2_000L
+                        )
+                        var watchdogHashChanged = false
+                        if (reply != null) {
+                            val hash = BossCourier
+                                .replyFingerprint(
+                                    reply.length.toString() + ":" +
+                                        reply.takeLast(2_000)
+                                )
+                            if (baselineReplyHash == null) {
+                                baselineReplyHash = hash
+                                lastReplyHash = hash
+                            } else if (hash == lastReplyHash) {
+                                // 45s unchanged is stronger
+                                // than the old 3x2s polls.
+                                stableReplyPolls = maxOf(
+                                    stableReplyPolls, 3
+                                )
+                            } else {
+                                watchdogHashChanged = true
+                                lastReplyHash = hash
+                                stableReplyPolls = 0
+                                if (hash != baselineReplyHash) {
+                                    replyChanged = true
+                                }
                             }
                         }
+                        // Heat (QC2 minor): the snapshot
+                        // already ran the same generating
+                        // probe; only re-probe when it
+                        // answered nothing at all.
+                        if (!snapshotSeen) {
+                            generating = isGeneratingStateSuspend(
+                                boss.id, isBoss = true,
+                                timeoutMs = 2_000L
+                            ) ?: generating
+                        }
+                        when (generating) {
+                            true -> {
+                                notGeneratingPolls = 0
+                                unknownSinceMs = 0L
+                                setWorkStatus(
+                                    boss.id,
+                                    ProfileWorkStatus.WORKING
+                                )
+                                announceWriting()
+                            }
+                            false -> {
+                                notGeneratingPolls = maxOf(
+                                    notGeneratingPolls, 2
+                                )
+                                unknownSinceMs = 0L
+                            }
+                            null -> {
+                                if (unknownSinceMs == 0L) {
+                                    unknownSinceMs =
+                                        SystemClock
+                                            .elapsedRealtime()
+                                }
+                            }
+                        }
+                        if (reply == null &&
+                            generating == null &&
+                            unknownSinceMs == 0L
+                        ) {
+                            unknownSinceMs =
+                                SystemClock.elapsedRealtime()
+                        }
+                        // QC3 Minor2: watchdog confirm
+                        // failures count toward the same
+                        // fatal decision as stable-knock
+                        // failures (see noteBossConfirmFailure).
+                        // A hash that just changed is
+                        // progress, not failure; a readable
+                        // reply with a known generating
+                        // state resets the counter.
+                        if (DoorKnockLogic
+                                .bossWatchdogConfirmFailure(
+                                    replyReadable =
+                                        reply != null,
+                                    generating = generating,
+                                    replyHashChanged =
+                                        watchdogHashChanged,
+                                    evidenceLanded =
+                                        bossEvidenceLandedNow()
+                                )
+                        ) {
+                            noteBossConfirmFailure("watchdog")
+                        } else {
+                            bossConfirmFailures = 0
+                            bossConfirmFailFirstAtMs = 0L
+                        }
+                    } else {
+                        knockState = DoorKnockLogic.onEvent(
+                            knockState, knockEvent,
+                            SystemClock.elapsedRealtime()
+                        )
+                        logDoorKnock(
+                            boss.label, knockEvent, knockState
+                        )
+                        when (knockEvent.kind) {
+                            DoorKnockLogic.KnockKind
+                                .REPLY_CHANGED -> {
+                                replyChanged = true
+                                stableReplyPolls = 0
+                                if (generating == true) {
+                                    notGeneratingPolls = 0
+                                    announceWriting()
+                                }
+                            }
+                            DoorKnockLogic.KnockKind
+                                .REPLY_STABLE -> {
+                                // QC1 M3: a page stable knock
+                                // alone never settles the Boss
+                                // watch. Confirm natively once
+                                // (snapshot + reply read +
+                                // generating) before granting
+                                // stable/not-generating credit.
+                                val snap = doorKnockSnapshotSuspend(
+                                    boss.id, isBoss = true,
+                                    token = knockToken, probe = ""
+                                )
+                                val snapGenerating = snap
+                                    ?.optInt("generating", -1)
+                                val snapReplyLen = snap
+                                    ?.optInt("replyLen", 0) ?: 0
+                                val replyText =
+                                    readReplyOrNullSuspend(
+                                        boss.id, isBoss = true,
+                                        timeoutMs = 2_000L
+                                    )
+                                val nativeGenerating =
+                                    isGeneratingStateSuspend(
+                                        boss.id, isBoss = true,
+                                        timeoutMs = 2_000L
+                                    )
+                                val confirmed =
+                                    snapGenerating == 0 &&
+                                        snapReplyLen > 0 &&
+                                        !replyText.isNullOrBlank() &&
+                                        nativeGenerating == false &&
+                                        (knockEvent.replyLen
+                                            ?: 0) > 0 &&
+                                        knockEvent.generating ==
+                                            false
+                                if (confirmed) {
+                                    stableReplyPolls = maxOf(
+                                        stableReplyPolls, 3
+                                    )
+                                    notGeneratingPolls = maxOf(
+                                        notGeneratingPolls, 2
+                                    )
+                                    unknownSinceMs = 0L
+                                    bossConfirmFailures = 0
+                                    bossConfirmFailFirstAtMs = 0L
+                                    val hash = BossCourier
+                                        .replyFingerprint(
+                                            replyText!!.length
+                                                .toString() + ":" +
+                                                replyText
+                                                    .takeLast(2_000)
+                                        )
+                                    // Only a hash that differs
+                                    // from a known baseline is
+                                    // a changed reply; a first
+                                    // confirmed hash seeds the
+                                    // baseline without claiming
+                                    // change (queue/verdict
+                                    // evidence still settles).
+                                    if (baselineReplyHash ==
+                                        null
+                                    ) {
+                                        baselineReplyHash = hash
+                                    } else if (hash !=
+                                        baselineReplyHash
+                                    ) {
+                                        replyChanged = true
+                                    }
+                                    lastReplyHash = hash
+                                } else {
+                                    // QC2 minor + QC3 Minor2:
+                                    // shared confirm-failure
+                                    // counter (stable knock and
+                                    // watchdog alike).
+                                    noteBossConfirmFailure(
+                                        "stable"
+                                    )
+                                }
+                            }
+                            DoorKnockLogic.KnockKind
+                                .GENERATING_STARTED -> {
+                                notGeneratingPolls = 0
+                                unknownSinceMs = 0L
+                                announceWriting()
+                            }
+                            DoorKnockLogic.KnockKind
+                                .GENERATING_STOPPED -> {
+                                notGeneratingPolls = maxOf(
+                                    notGeneratingPolls, 1
+                                )
+                            }
+                            else -> Unit
+                        }
                     }
-                    val newPending = bossPendingTasks.size -
-                        baselinePending
+                    // QC1 minor: queue can shrink during
+                    // the watch; a negative delta is not
+                    // fresh work.
+                    val newPending = (bossPendingTasks.size -
+                        baselinePending).coerceAtLeast(0)
                     val verdictFresh = qcPhase &&
                         lastBossQcVerdictAtMs > baselineVerdictAt
                     // QC phase: verdict outranks queue, progress
@@ -1604,9 +2324,13 @@ class MainActivity : ComponentActivity() {
                                 message = "Gemini QC: LOLOS. " +
                                     "Link MP4 ada di balasan " +
                                     "Gemini dan panel hasil." +
-                                    if (newPending > 0) {
-                                        " Ada $newPending tugas " +
-                                            "lanjutan di antrean."
+                                    if (bossPendingTasks
+                                            .isNotEmpty()
+                                    ) {
+                                        " Total antrean " +
+                                            "${bossPendingTasks.size} " +
+                                            "tugas lanjutan di " +
+                                            "beranda."
                                     } else {
                                         ""
                                     },
@@ -1620,17 +2344,17 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     CourierStage.BOSS_REPLY_DONE
                                 },
-                                message = if (newPending > 0) {
-                                    "Gemini QC: REVISI — " +
-                                        "$newPending tugas revisi " +
-                                        "sudah antre di beranda, " +
-                                        "tap Jalankan tugas Bos."
-                                } else {
-                                    "Gemini QC: REVISI, tapi " +
-                                        "belum ada tugas revisi " +
-                                        "baru yang terdeteksi. " +
-                                        "Cek chat Gemini."
-                                },
+                                // 1.4.0-bos: total pending is
+                                // the headline count, same
+                                // number as the queue button
+                                // (root cause of 1 vs 2).
+                                message = DoorKnockLogic
+                                    .queuePanelMessage(
+                                        freshCount = newPending,
+                                        totalPending =
+                                            bossPendingTasks.size,
+                                        revision = true
+                                    ),
                                 activeAccount = boss,
                                 running = false,
                                 progressPercentOverride = 95,
@@ -1649,10 +2373,13 @@ class MainActivity : ComponentActivity() {
                         )
                         updateCourierUiState(
                             stage = CourierStage.QUEUE_READY,
-                            message = "Antrean siap: " +
-                                "${bossPendingTasks.size} tugas " +
-                                "dari Gemini sudah masuk di " +
-                                "beranda — tap Jalankan tugas Bos.",
+                            message = DoorKnockLogic
+                                .queuePanelMessage(
+                                    freshCount = newPending,
+                                    totalPending =
+                                        bossPendingTasks.size,
+                                    revision = false
+                                ),
                             activeAccount = boss,
                             running = false,
                             progressPercentOverride = 40
@@ -1669,10 +2396,14 @@ class MainActivity : ComponentActivity() {
                         )
                         updateCourierUiState(
                             stage = CourierStage.QUEUE_READY,
-                            message = "Gemini memberi " +
-                                "$newPending tugas baru " +
-                                "(verdict QC tidak terdeteksi) — " +
-                                "sudah antre di beranda.",
+                            message = "Verdict QC tidak " +
+                                "terdeteksi. " + DoorKnockLogic
+                                .queuePanelMessage(
+                                    freshCount = newPending,
+                                    totalPending =
+                                        bossPendingTasks.size,
+                                    revision = false
+                                ),
                             activeAccount = boss,
                             running = false,
                             progressPercentOverride = 95,
@@ -1681,41 +2412,73 @@ class MainActivity : ComponentActivity() {
                         finished = true
                         break
                     }
-                    val generating = isGeneratingStateSuspend(
-                        boss.id, isBoss = true, timeoutMs = 2_000L
-                    )
-                    if (generating == true) {
-                        notGeneratingPolls = 0
-                        unknownPolls = 0
-                        setWorkStatus(
-                            boss.id, ProfileWorkStatus.WORKING
+                    // QC4 minor: evidence-landed settlement
+                    // above runs before this fatal decision,
+                    // and landed verdict/queue evidence
+                    // suppresses the fatal outright — the
+                    // watch keeps waiting for settlement
+                    // instead of failing over a reply that
+                    // already arrived.
+                    if (bossConfirmFatal != null &&
+                        DoorKnockLogic.bossEvidenceLanded(
+                            qcPhase = qcPhase,
+                            verdictFresh = verdictFresh,
+                            newPending = newPending
                         )
-                        if (!announcedWriting) {
-                            announcedWriting = true
-                            updateCourierUiState(
-                                stage = CourierStage
-                                    .WAITING_BOSS_REPLY,
-                                message = if (qcPhase) {
-                                    "Gemini sedang QC hasil " +
-                                        "pekerja — pantau dari " +
+                    ) {
+                        bossConfirmFatal = null
+                        bossConfirmFailures = 0
+                        bossConfirmFailFirstAtMs = 0L
+                        logCourierEvent(
+                            "WATCH_CONFIRM_FATAL_SUPPRESSED " +
+                                "evidenceLanded"
+                        )
+                    }
+                    // QC2 minor + QC3 Minor2: repeated Boss
+                    // confirm failures (stable knock or
+                    // watchdog) end the watch with the named
+                    // decision, queue/verdict already landed
+                    // stays on home.
+                    bossConfirmFatal?.let { fatal ->
+                        watchFailureMessage =
+                            DoorKnockLogic.failureMessage(
+                                fatal, "Gemini"
+                            )
+                        logCourierEvent(
+                            "WATCH_CONFIRM_FATAL " +
+                                DoorKnockLogic.failureCode(fatal)
+                        )
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.IDLE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.FAILED,
+                            message = watchFailureMessage +
+                                if (bossPendingTasks
+                                        .isNotEmpty()
+                                ) {
+                                    " Total antrean " +
+                                        "${bossPendingTasks.size} " +
+                                        "tugas tetap ada di " +
                                         "beranda."
                                 } else {
-                                    "Gemini sedang menulis " +
-                                        "tugas — antrean akan " +
-                                        "muncul otomatis di beranda."
+                                    ""
                                 },
-                                activeAccount = boss,
-                                progressPercentOverride =
-                                    if (qcPhase) 95 else 30
-                            )
-                        }
-                    } else if (generating == false) {
-                        notGeneratingPolls++
-                        unknownPolls = 0
-                    } else {
-                        unknownPolls++
+                            activeAccount = boss,
+                            running = false,
+                            progressPercentOverride =
+                                if (qcPhase) 95 else 30
+                        )
+                        finished = true
                     }
-                    if (unknownPolls >= 15 && !replyChanged &&
+                    if (finished) break
+                    // Generating/reply state was gathered by
+                    // the knock or the 45s watchdog above;
+                    // no 2s polling remains in this watch.
+                    if (unknownSinceMs > 0L &&
+                        SystemClock.elapsedRealtime() -
+                            unknownSinceMs >= 45_000L &&
+                        !replyChanged &&
                         bossPendingTasks.size <= baselinePending &&
                         !verdictFresh
                     ) {
@@ -1751,7 +2514,7 @@ class MainActivity : ComponentActivity() {
                         // coming; end honestly instead of
                         // heating the phone for 10 minutes.
                         (!replyChanged &&
-                            notGeneratingPolls >= 5 &&
+                            notGeneratingPolls >= 2 &&
                             elapsed >= 90_000L)
                     if (settledNoQueue &&
                         bossPendingTasks.size <= baselinePending &&
@@ -1777,6 +2540,12 @@ class MainActivity : ComponentActivity() {
                                     "belum ada TUGAS yang " +
                                     "terdeteksi. Cek chat Gemini " +
                                     "/ format TUGAS-nya."
+                            } + if (bossPendingTasks.isNotEmpty()) {
+                                " Total antrean " +
+                                    "${bossPendingTasks.size} " +
+                                    "tugas tetap ada di beranda."
+                            } else {
+                                ""
                             },
                             activeAccount = boss,
                             running = false,
@@ -1791,10 +2560,33 @@ class MainActivity : ComponentActivity() {
                         finished = true
                         break
                     }
-                    // QC2 M1: periodic FGS cross-check in
-                    // the longest silent phase.
-                    syncForegroundService()
-                    delay(2_000L)
+                    // Honest knock panel line, throttled;
+                    // percent stays the stage milestone.
+                    val panelNowMs =
+                        SystemClock.elapsedRealtime()
+                    if (panelNowMs - lastKnockPanelAtMs >=
+                        5_000L
+                    ) {
+                        lastKnockPanelAtMs = panelNowMs
+                        updateCourierUiState(
+                            stage = CourierStage
+                                .WAITING_BOSS_REPLY,
+                            message = DoorKnockLogic
+                                .panelMessage(
+                                    label = "Gemini",
+                                    state = knockState,
+                                    lastMovementClock =
+                                        clockTextForElapsed(
+                                            knockState
+                                                .lastMovementAtMs
+                                        )
+                                ),
+                            activeAccount = boss,
+                            progressPercentOverride =
+                                if (qcPhase) 95 else 30,
+                            logEvent = false
+                        )
+                    }
                 }
                 if (!finished && isAppForeground &&
                     currentCoroutineContext().isActive &&
@@ -1804,10 +2596,19 @@ class MainActivity : ComponentActivity() {
                     setWorkStatus(boss.id, ProfileWorkStatus.IDLE)
                     updateCourierUiState(
                         stage = CourierStage.FAILED,
-                        message = "Menunggu balasan Gemini " +
-                            "melewati 10 menit — pemantauan " +
-                            "dihentikan supaya HP tidak panas. " +
-                            "Buka profil Bos untuk cek balasannya.",
+                        message = watchFailureMessage.ifBlank {
+                            "Menunggu balasan Gemini melewati " +
+                                "batas maksimum 20 menit — " +
+                                "pemantauan dihentikan supaya " +
+                                "HP tidak panas. Buka profil " +
+                                "Bos untuk cek balasannya."
+                        } + if (bossPendingTasks.isNotEmpty()) {
+                            " Total antrean " +
+                                "${bossPendingTasks.size} tugas " +
+                                "tetap ada di beranda."
+                        } else {
+                            ""
+                        },
                         activeAccount = boss,
                         running = false
                     )
@@ -1816,9 +2617,29 @@ class MainActivity : ComponentActivity() {
                 logCourierEvent("WATCH_CANCELLED")
                 throw e
             } finally {
-                // Generation token: a stale watch finally must
-                // never tear down a newer watch.
-                if (generation == bossReplyWatchGeneration) {
+                // QC1 M4: cleanup is identity/token-checked.
+                // This watch always removes its OWN wake,
+                // observer (JS token guard) and channel —
+                // even when cancel/supersede already bumped
+                // the generation, which used to leak all
+                // three. Shared state is only torn down by
+                // the current generation, so a stale finally
+                // never kills a newer watch.
+                unregisterDoorKnockWake(boss.id, knockToken)
+                if (!CourierLogic.rendererEpochChanged(
+                        knockEpochAtStart,
+                        webViewManager.rendererEpoch(boss.id)
+                    )
+                ) {
+                    webViewManager.removeDoorKnock(
+                        boss.id, knockToken
+                    )
+                }
+                knockChannel.close()
+                if (DoorKnockLogic.shouldCleanupShared(
+                        generation, bossReplyWatchGeneration
+                    )
+                ) {
                     bossReplyWatchActive = false
                     bossReplyWatchQc = false
                     // QC1 M1: clear keep-awake BEFORE resting,
@@ -2330,11 +3151,18 @@ class MainActivity : ComponentActivity() {
         updateCourierUiState(
             stage = CourierStage.WAITING_APPROVAL,
             message = "Butuh izin di ${account.label} — putuskan " +
-                "di panel izin beranda, kurir lanjut otomatis.",
+                "di panel izin beranda, kurir lanjut otomatis. " +
+                "Waktu izin tidak memakan batas tunggu " +
+                "(maks +${maxWaitMs / 60_000L} menit).",
             activeAccount = account,
             canCancel = true
         )
+        logCourierEvent(
+            "APPROVAL_WAIT_START ${account.label} " +
+                "capPlusMax${maxWaitMs / 60_000L}m"
+        )
         val waitStartMs = SystemClock.elapsedRealtime()
+        var lastApprovalFgsSyncMs = 0L
         if (taskIndex != null) {
             updateCourierTaskUi(
                 taskIndex, CourierTaskStatus.RUNNING,
@@ -2388,8 +3216,16 @@ class MainActivity : ComponentActivity() {
                         "tetap antre. Tap Lihat profil."
                 return false
             }
-            syncForegroundService()
-            delay(2_000L)
+            // QC1 minor: approval refresh 4s (was 2s),
+            // FGS sync throttled to 15s during the loop.
+            val approvalNowMs = SystemClock.elapsedRealtime()
+            if (approvalNowMs - lastApprovalFgsSyncMs >=
+                15_000L
+            ) {
+                lastApprovalFgsSyncMs = approvalNowMs
+                syncForegroundService()
+            }
+            delay(4_000L)
             card = refreshApprovalCard(account)
         }
         updateCourierUiState(
@@ -2503,6 +3339,48 @@ class MainActivity : ComponentActivity() {
      * count Ambri's own opens, not the courier moving between chats).
      */
     private fun registerAccountCallbacks(account: MuseAccount) {
+        // 1.4.0-bos: route door knocks to the active
+        // wait/watch for this profile (token-checked
+        // there). No active wait = knock dropped; the
+        // observer only exists during a wait anyway.
+        webViewManager.setDoorKnockCallback(account.id) {
+                token, kind, generating, replyLen,
+                replyHash, taskVisible ->
+            // QC1 B1/minor: replyLen is carried through
+            // (it used to be discarded), and only the
+            // exact registered wait token is accepted —
+            // empty/foreign page tokens are dropped.
+            val registration = doorKnockWake[account.id]
+                ?: return@setDoorKnockCallback
+            if (!DoorKnockLogic.wakeAccepts(
+                    registration.token, token
+                )
+            ) {
+                return@setDoorKnockCallback
+            }
+            val knockKind = runCatching {
+                DoorKnockLogic.KnockKind.valueOf(kind)
+            }.getOrNull() ?: return@setDoorKnockCallback
+            registration.wake(
+                DoorKnockLogic.KnockEvent(
+                    kind = knockKind,
+                    generating = when (generating) {
+                        1 -> true
+                        0 -> false
+                        else -> null
+                    },
+                    replyChanged = knockKind ==
+                        DoorKnockLogic.KnockKind.REPLY_CHANGED,
+                    taskVisible = when (taskVisible) {
+                        1 -> true
+                        0 -> false
+                        else -> null
+                    },
+                    replyHash = replyHash,
+                    replyLen = replyLen
+                )
+            )
+        }
         webViewManager.setAccountEventCallbacks(
             accountId = account.id,
             onIdentityDetected = { name ->
@@ -2531,7 +3409,8 @@ class MainActivity : ComponentActivity() {
             onScheduledTasksUpdated = { tasks ->
                 updateAccountField(account.id) { it.copy(scheduledTasks = tasks) }
             },
-            onBossReplyFull = { fullText, replyCount ->
+            onBossReplyFull = { fullText, replyCount,
+                    identityHash ->
                 // Tahap 2 — Boss only. Accumulate the
                 // TUGAS lines in the reply; never
                 // replace the pending list (a casual
@@ -2540,66 +3419,143 @@ class MainActivity : ComponentActivity() {
                 // never re-queue a task that already
                 // ran in a completed run.
                 if (account.isBoss) {
+                    // QC2-2: identity in the emit key, or a
+                    // new identical reply at the same node
+                    // count would be dropped before classify.
                     val replyKey = BossCourier.replyFingerprint(
                         fullText, replyCount
-                    )
+                    ) + "@" + identityHash
                     if (replyKey != bossLastReplyKey) {
                         bossLastReplyKey = replyKey
-                        CourierLogic.parseQcVerdict(fullText)
-                            ?.let { verdict ->
-                                lastBossQcVerdict = verdict
-                                lastBossQcVerdictAtMs =
-                                    SystemClock.elapsedRealtime()
-                                logCourierEvent(
-                                    "QC_VERDICT $verdict"
-                                )
-                            }
-                        // "Hapus antrean": a reply
-                        // Ambri already cleared
-                        // never queues again, even
-                        // when the observer
-                        // re-emits it after a
-                        // restart. A new reply has
-                        // a new fingerprint and
-                        // queues normally.
+                        // QC2-2: count-free text hash +
+                        // stable preceding-user identity.
+                        // EVERY processed reply is recorded
+                        // below (verdict-only LOLOS and
+                        // dismissed included). A count rise
+                        // alone (lazy history / fallback
+                        // selector) is a re-emit: it never
+                        // refreshes the verdict timestamp or
+                        // re-queues. Identical text is fresh
+                        // only with a different preceding-user
+                        // identity, or (identity unknown) a
+                        // count rise after a new Boss send.
+                        // An evicted verdict still classifies
+                        // against the separate last-verdict
+                        // record, never as NEW.
+                        val replyTextHash =
+                            BossCourier.replyFingerprint(fullText, 0)
+                        val seenBefore =
+                            processedBossReplySeen[replyTextHash]
+                                ?: lastVerdictReplySeen
+                                    ?.takeIf {
+                                        replyTextHash ==
+                                            lastVerdictReplyHash
+                                    }
+                        val replyClass = DoorKnockLogic
+                            .classifyBossReply(
+                                seen = seenBefore,
+                                replyCount = replyCount,
+                                sendSequence = bossSendSequence,
+                                identityHash = identityHash
+                            )
+                        val isReemit = replyClass ==
+                            DoorKnockLogic.BossReplyClass
+                                .REEMIT_OLD
+                        if (!isReemit) {
+                            CourierLogic.parseQcVerdict(fullText)
+                                ?.let { verdict ->
+                                    lastBossQcVerdict = verdict
+                                    lastBossQcVerdictAtMs =
+                                        SystemClock.elapsedRealtime()
+                                    logCourierEvent(
+                                        "QC_VERDICT $verdict"
+                                    )
+                                }
+                        } else {
+                            logCourierEvent(
+                                "BOSS_REPLY_REEMIT count=" +
+                                    replyCount
+                            )
+                        }
+                        // "Hapus antrean": a reply Ambri
+                        // already cleared never queues
+                        // again, even when the observer
+                        // re-emits it after a restart. A new
+                        // reply (or new identical identity)
+                        // has a new fingerprint and queues
+                        // normally. QC3 Major3:
+                        // shouldQueueReply also checks the
+                        // legacy 1.3.9 fingerprint form
+                        // (no "@identity") so dismissals
+                        // persisted before 1.4.0 still match.
                         val fingerprint = replyKey
-                        if (BossCourier.shouldQueueReply(
+                        if (!isReemit &&
+                            BossCourier.shouldQueueReply(
                                 fingerprint,
                                 dismissedBossReplyFingerprints
                             )
                         ) {
                             val parsed = BossCourier.parseTasks(fullText)
-                            val existingKeys = bossPendingTasks
-                                .map { BossCourier.taskKey(it) }.toSet()
-                            val completedKeys = bossCompletedTasks
-                                .map { BossCourier.taskKey(it) }.toSet()
-                            // QC round 2 N6: dedupe
-                            // WITHIN the parsed list
-                            // too — two identical
-                            // TUGAS lines in one reply
-                            // used to both queue.
+                            // One merge path for the queue
+                            // (DoorKnockLogic.mergePending).
+                            // QC3 Minor4: only NEW_IDENTICAL
+                            // may bypass the processed-hash
+                            // guard (its hash is removed from
+                            // the set passed in). Removing it
+                            // unconditionally made the guard
+                            // dead — alreadyProcessedReply
+                            // could never be true. A plain NEW
+                            // classification whose text hash
+                            // is still in the processed set
+                            // (seen record evicted) is now
+                            // blocked by the guard as intended;
+                            // task-level dedupe against
+                            // pending / completed still applies.
                             val isRevisionReply =
                                 CourierLogic.parseQcVerdict(
                                     fullText
                                 ) == "REVISI"
-                            val fresh = parsed
-                                .distinctBy { BossCourier.taskKey(it) }
-                                .filter {
-                                    BossCourier.taskKey(it) !in existingKeys &&
-                                        (isRevisionReply ||
-                                            BossCourier.taskKey(it) !in completedKeys)
-                                }
-                            if (fresh.isNotEmpty()) {
-                                bossPendingTasks = bossPendingTasks + fresh
+                            val merge = DoorKnockLogic.mergePending(
+                                pending = bossPendingTasks,
+                                completed = bossCompletedTasks,
+                                parsed = parsed,
+                                isRevisionReply = isRevisionReply,
+                                replyTextHash = replyTextHash,
+                                processedReplyTextHashes =
+                                    if (replyClass ==
+                                        DoorKnockLogic
+                                            .BossReplyClass
+                                            .NEW_IDENTICAL
+                                    ) {
+                                        processedBossReplyTextHashes -
+                                            replyTextHash
+                                    } else {
+                                        processedBossReplyTextHashes
+                                    }
+                            )
+                            if (merge.freshCount > 0) {
+                                bossPendingTasks = merge.pending
                             }
-                            // Remember this reply as
-                            // a source of the pending
-                            // queue when any of its
-                            // tasks is pending now —
-                            // including a repeat reply
-                            // whose tasks de-duplicated
-                            // away, so clearing the
-                            // queue also dismisses it.
+                            if (parsed.isNotEmpty()) {
+                                logCourierEvent(
+                                    "QUEUE_MERGE fresh=" +
+                                        "${merge.freshCount} " +
+                                        "deduped=" +
+                                        "${merge.dedupedCount} " +
+                                        "total=" +
+                                        "${bossPendingTasks.size} " +
+                                        "class=" + replyClass.name +
+                                        " alreadyProcessed=" +
+                                        merge.alreadyProcessedReply
+                                )
+                            }
+                            // Remember this reply as a source
+                            // of the pending queue when any of
+                            // its tasks is pending now —
+                            // including a repeat reply whose
+                            // tasks de-duplicated away, so
+                            // clearing the queue also
+                            // dismisses it.
                             val pendingKeys = bossPendingTasks
                                 .map { BossCourier.taskKey(it) }.toSet()
                             if (parsed.any {
@@ -2609,6 +3565,48 @@ class MainActivity : ComponentActivity() {
                                 bossPendingReplyFingerprints += fingerprint
                             }
                         }
+                        // Record EVERY processed reply —
+                        // verdict-only, dismissed, casual and
+                        // task replies alike (QC1 M7/QC2-2).
+                        // QC4 Major: pass the class so a
+                        // REEMIT_OLD after a new send does
+                        // not advance the seen sendSequence
+                        // (count still updates); the same
+                        // record feeds lastVerdictReplySeen
+                        // below, protecting it too.
+                        val updatedSeen = DoorKnockLogic
+                            .updatedSeenBossReply(
+                                seen = seenBefore,
+                                replyCount = replyCount,
+                                sendSequence = bossSendSequence,
+                                identityHash = identityHash,
+                                replyClass = replyClass
+                            )
+                        processedBossReplySeen[replyTextHash] =
+                            updatedSeen
+                        processedBossReplyTextHashes +=
+                            replyTextHash
+                        while (
+                            processedBossReplyTextHashes.size > 50
+                        ) {
+                            val evicted =
+                                processedBossReplyTextHashes.first()
+                            processedBossReplyTextHashes
+                                .remove(evicted)
+                            processedBossReplySeen.remove(evicted)
+                        }
+                        // QC2-2: the last verdict identity is
+                        // kept apart from the evicting set
+                        // above (persisted in the same save),
+                        // so eviction cannot make it NEW.
+                        if (CourierLogic.parseQcVerdict(
+                                fullText
+                            ) != null
+                        ) {
+                            lastVerdictReplyHash = replyTextHash
+                            lastVerdictReplySeen = updatedSeen
+                        }
+                        saveProcessedBossReplyTextHashes()
                     }
                 }
             }
@@ -3013,6 +4011,11 @@ class MainActivity : ComponentActivity() {
                 ).show()
             } finally {
                 bossInstructionInFlight = false
+                // QC2-2: a delivered/ambiguous prompt is send
+                // evidence for identical-reply classification.
+                if (promptDelivered || promptAmbiguous) {
+                    noteBossSendEvidence()
+                }
                 // Minor 1: final panel state FIRST, then rest
                 // scheduling with explicit clearlyFailed — the
                 // old order scheduled rest while the stage was
@@ -3096,6 +4099,61 @@ class MainActivity : ComponentActivity() {
                 restIfBackgroundedAfterRun()
             }
         }
+    }
+
+    private fun loadProcessedBossReplyTextHashes(): List<String> {
+        val raw = getSharedPreferences(
+            BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+        ).getString(KEY_PROCESSED_REPLY_TEXT_HASHES, null)
+            ?: return emptyList()
+        return raw.split("\n").filter { it.isNotBlank() }
+            .takeLast(50)
+    }
+
+    private fun saveProcessedBossReplyTextHashes() {
+        runCatching {
+            getSharedPreferences(
+                BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+            ).edit().putString(
+                KEY_PROCESSED_REPLY_TEXT_HASHES,
+                // QC2-2: "hash@count@sendSeq@identity" so
+                // position identity survives restart; legacy
+                // forms load re-emit-safe.
+                processedBossReplyTextHashes.joinToString("\n") {
+                    hash ->
+                    DoorKnockLogic.encodeSeenBossReply(
+                        hash,
+                        processedBossReplySeen[hash]
+                            ?: DoorKnockLogic.SeenBossReply()
+                    )
+                }
+            ).putString(
+                KEY_LAST_VERDICT_REPLY,
+                lastVerdictReplySeen?.let { seen ->
+                    DoorKnockLogic.encodeSeenBossReply(
+                        lastVerdictReplyHash, seen
+                    )
+                }
+            ).commit()
+        }
+    }
+
+    /**
+     * QC2-2: proof a new Boss prompt/summary was sent
+     * (verified or ambiguous — ambiguous may have landed).
+     * Persisted immediately; classifyBossReply compares it
+     * against the sequence recorded when a reply was seen.
+     */
+    private fun noteBossSendEvidence() {
+        bossSendSequence++
+        runCatching {
+            getSharedPreferences(
+                BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+            ).edit().putLong(
+                KEY_BOSS_SEND_SEQUENCE, bossSendSequence
+            ).commit()
+        }
+        logCourierEvent("BOSS_SEND_EVIDENCE seq=$bossSendSequence")
     }
 
     private fun loadDismissedBossReplyFingerprints(): List<String> {
@@ -3728,6 +4786,29 @@ class MainActivity : ComponentActivity() {
                     // accepts a change from that snapshot.
                     val baselineReply: String? =
                         readReplyOrNullSuspend(worker.id, isBoss = false)
+                    // QC3 Major2: pre-send reply count/hash,
+                    // captured after the baseline text and
+                    // immediately before the send. This is
+                    // the evidence comparator in the wait: a
+                    // fast reply finished before the observer
+                    // installs is a count rise / hash change
+                    // against THIS snapshot (against the
+                    // install snapshot it never moves), and
+                    // an empty baseline with pre-send nodes
+                    // present is known-untrusted there.
+                    // (-1, "") = unknown, never empty chat.
+                    val (preSendReplyCount, preSendReplyHash) =
+                        preSendReplySnapshotSuspend(
+                            worker.id, isBoss = false
+                        )
+                    logCourierEvent(
+                        "WORKER_PRESEND ${worker.label} " +
+                            "count=" + preSendReplyCount +
+                            " baselineEmpty=" +
+                            (baselineReply?.isEmpty() == true) +
+                            " baselineUnknown=" +
+                            (baselineReply == null)
+                    )
                     // Shield the verified send (see Boss prompt):
                     // a cancel landing here must not duplicate a
                     // task that actually reached the worker.
@@ -3911,11 +4992,18 @@ class MainActivity : ComponentActivity() {
                     val epochAtWaitStart =
                         webViewManager.rendererEpoch(worker.id)
                     lastWaitApprovalCapExceeded = false
-                    val reply = waitForWorkerReply(worker, baselineReply, taskIndex)
+                    val reply = waitForWorkerReply(
+                        worker, baselineReply, taskIndex,
+                        taskText = task.taskText,
+                        preSendReplyCount = preSendReplyCount,
+                        preSendReplyHash = preSendReplyHash
+                    )
                     logCourierEvent(
                         "WORKER_REPLY ${worker.label} " +
                             "blank=${reply.isBlank()} " +
-                            "chars=${reply.length}"
+                            "chars=${reply.length} " +
+                            "waitFailure=" +
+                            lastWorkerWaitFailureCode.ifBlank { "-" }
                     )
                     if (reply.isNotBlank()) {
                         setWorkStatus(
@@ -3961,7 +5049,14 @@ class MainActivity : ComponentActivity() {
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.FAILED,
-                            detail = "Tidak membalas dalam batas waktu"
+                            // 1.4.0-bos: specific silence
+                            // reason, not a generic timeout.
+                            detail =
+                                lastWorkerWaitFailureMessage
+                                    .ifBlank {
+                                        "Tidak membalas dalam " +
+                                            "batas waktu"
+                                    }
                         )
                     }
                     results[provisionalIndex] = CourierResult(
@@ -3979,6 +5074,18 @@ class MainActivity : ComponentActivity() {
                                     "batas tunggu kurir. Tugas tidak " +
                                     "diulang; cek chat ${worker.label} " +
                                     "untuk hasil akhirnya."
+                            approvalCapExceeded ->
+                                "Menunggu izin di ${worker.label} " +
+                                    "melewati batas setelah tugas " +
+                                    "terkirim. Tugas tidak diulang; " +
+                                    "putuskan izin lalu cek chat " +
+                                    "${worker.label}."
+                            lastWorkerWaitFailureMessage
+                                .isNotBlank() ->
+                                lastWorkerWaitFailureMessage +
+                                    " Tugas tetap antre; jangan " +
+                                    "jalankan lagi sebelum " +
+                                    "memastikan chat pekerja."
                             else ->
                                 "(pekerja tidak membalas dalam batas waktu)"
                         },
@@ -4208,6 +5315,9 @@ class MainActivity : ComponentActivity() {
                                 "$lastCourierExceptionName"
                         )
                     } finally {
+                        // QC2-2: summary sent (incl. ambiguous
+                        // treated as sent) is send evidence.
+                        if (summarySent) noteBossSendEvidence()
                         if (summarySent) {
                             // QC round 2 N4: only DELIVERED tasks are
                             // cleared from pending and marked completed.
@@ -5068,12 +6178,19 @@ class MainActivity : ComponentActivity() {
         } ?: true
 
     /**
-     * Poll the worker's latest reply until a NEW reply (different
-     * from [baseline], the reply snapshot taken before the task was
-     * sent) stops changing and the site no longer shows a stop
-     * button, or the 180s cap is hit. Returns "" on timeout — the
-     * caller reports it as undelivered and never returns stale text
-     * as if it were the answer to this task.
+     * 1.4.0-bos "ketuk pintu": wait event-driven for a NEW
+     * reply (different from [baseline], the reply snapshot
+     * taken before the task was sent). A MutationObserver
+     * in the worker page knocks on generating start/stop,
+     * reply change and reply stable (4s quiet); the courier
+     * sleeps on a channel between knocks and only wakes on
+     * a 45s watchdog to re-snapshot, check approval cards
+     * and apply limits: 10m silence (no movement and no
+     * generating signal) fails with a specific reason,
+     * generating extends silence for quiet renders, 30m
+     * hard cap always ends it. Returns "" on failure with
+     * [lastWorkerWaitFailureCode]/Message set — the caller
+     * never returns stale text as this task's answer.
      *
      * QC round 2 N8 (old rule, superseded by #13 below): [baseline]
      * is null when the baseline read timed out ("no baseline") —
@@ -5097,13 +6214,31 @@ class MainActivity : ComponentActivity() {
      * text alone, so that reply still times out instead of
      * being returned as stale text — a false timeout, not a
      * false success.
+     *
+     * QC3 Major2: [preSendReplyCount]/[preSendReplyHash] are
+     * the reply-node count/hash captured BEFORE the send
+     * (-1/"" = unknown). They are the extra-evidence
+     * comparator for an empty baseline: a fast reply that
+     * finished before the observer installed is a count
+     * rise / hash change against pre-send, while against
+     * the install snapshot it never moves (the old false
+     * timeout). An empty baseline with pre-send count > 0
+     * is untrusted — the baseline read missed an existing
+     * reply — so a hash change from the empty-text hash
+     * alone never accepts there (see
+     * DoorKnockLogic.preSendExtraEvidence).
      */
     private suspend fun waitForWorkerReply(
         worker: MuseAccount,
         baseline: String?,
-        taskIndex: Int? = null
+        taskIndex: Int? = null,
+        taskText: String = "",
+        preSendReplyCount: Int = -1,
+        preSendReplyHash: String = ""
     ): String {
         val workerId = worker.id
+        lastWorkerWaitFailureCode = ""
+        lastWorkerWaitFailureMessage = ""
         // QC round 3 #13 (null-baseline rule): when the pre-send
         // baseline timed out (null), there is no trusted snapshot
         // of the old reply, so the first text observed AFTER the
@@ -5111,18 +6246,25 @@ class MainActivity : ComponentActivity() {
         // itself — only a later change from it counts as the new
         // reply. A non-null baseline keeps the old behaviour.
         var postSendBaseline: String? = baseline
-        var postSendSeeded: Boolean = baseline != null
-        var lastText = baseline ?: ""
-        var stablePolls = 0
-        var missingWebViewPolls = 0
         val startMs = SystemClock.elapsedRealtime()
-        var deadlineMs = startMs + 300_000L
-        var hardDeadlineMs = startMs + 900_000L
         // 1.3.6-bos: time spent blocked on Ambri's approval
         // decision does not eat the reply budget (bounded).
         var approvalWaitMs = 0L
         var approvalPanelShown = false
         var approvalCheckDisabled = false
+        var missingWebViewWatchdogs = 0
+        // 1.4.0-bos door-knock state for this wait.
+        val knockProbe = taskText.trim()
+            .replace(Regex("\\s+"), " ").take(80)
+        var knockState = DoorKnockLogic.initial(startMs)
+        var nextWatchdogAtMs = startMs +
+            DoorKnockLogic.WATCHDOG_INTERVAL_MS
+        var lastKnockReplyHash = ""
+        var lastWatchdogReplyHash = ""
+        var lastKnockPanelAtMs = 0L
+        var lastKnockPanelState: DoorKnockLogic.WaitState? =
+            null
+        var lastApprovalCheckAtMs = 0L
         // QC tahap 3 M3-1: the send was already verified when
         // this wait starts. Snapshot the renderer epoch; ANY
         // death from here (first death included) ends the wait
@@ -5134,161 +6276,734 @@ class MainActivity : ComponentActivity() {
         fun epochChanged(): Boolean = CourierLogic.rendererEpochChanged(
             startEpoch, webViewManager.rendererEpoch(workerId)
         )
-        while (SystemClock.elapsedRealtime() < deadlineMs) {
-            // QC3 Major: periodic FGS cross-check in the
-            // longest courier phase (worker render wait),
-            // before every continue branch below.
-            syncForegroundService()
-            // QC round 2 N1: plain suspend fun — see
-            // waitForComposerReady for why bare `isActive` is wrong here.
-            if (!currentCoroutineContext().isActive) return ""
-            if (epochChanged()) return ""
-            // Minor 9: delay respects the current deadline.
-            val delayMs = minOf(
-                2_000L, deadlineMs - SystemClock.elapsedRealtime()
+        val knockToken = "dk-${++doorKnockSequence}-e$startEpoch"
+        val knockChannel =
+            Channel<DoorKnockLogic.KnockEvent>(Channel.UNLIMITED)
+        registerDoorKnockWake(workerId, knockToken, knockChannel)
+        // QC1 B1/M1/M2 confirmation bookkeeping. QC3
+        // Major2: the evidence comparator starts as the
+        // PRE-SEND count/hash; the install snapshot below
+        // only fills it when the pre-send snapshot was
+        // unknown (old install-comparator behaviour as
+        // fallback, never overriding pre-send proof).
+        var evidenceBaseReplyHash = preSendReplyHash
+        var evidenceBaseReplyCount = preSendReplyCount
+        if (DoorKnockLogic.emptyBaselineUntrusted(
+                baseline, preSendReplyCount
             )
-            if (delayMs <= 0) break
-            delay(delayMs)
-            if (epochChanged()) return ""
-            // M3: no warm WebView means isGenerating reports
-            // "true" (unknown) forever and this wait would burn
-            // ~10 minutes. Allow a few polls for a bounded
-            // renderer recreation, then give up honestly.
-            if (workerId !in webViewManager.warmAccountIds) {
-                missingWebViewPolls++
-                if (missingWebViewPolls >= 3 ||
-                    rendererDeadAccountId == workerId
-                ) {
-                    return ""
-                }
-                continue
+        ) {
+            logCourierEvent(
+                "WORKER_BASELINE_EMPTY_UNTRUSTED " +
+                    "${worker.label} preCount=" +
+                    preSendReplyCount
+            )
+        }
+        var confirmFailCount = 0
+        var confirmFailFirstAtMs = 0L
+        var confirmFailCategory = ""
+        var fatalConfirmDecision: DoorKnockLogic.Decision? = null
+        var stoppedAtMs: Long? = null
+        var lastApprovalFgsSyncMs = 0L
+        // QC2-1: taskVisible is NOT evidence (probe can
+        // match an identical older task). QC3 Major2: only
+        // generating seen, hash moved, or replyCount rose
+        // against the PRE-SEND snapshot (install snapshot
+        // only as unknown-pre-send fallback), with the
+        // untrusted-empty-baseline guard — composed in
+        // pure logic and unit-tested.
+        fun extraEvidence(): Boolean =
+            DoorKnockLogic.preSendExtraEvidence(
+                generatingSeenEver =
+                    knockState.generatingSeenEver,
+                baselineEmpty =
+                    postSendBaseline?.isEmpty() == true,
+                preSendReplyHash = evidenceBaseReplyHash,
+                lastReplyHash = knockState.lastReplyHash,
+                preSendReplyCount = evidenceBaseReplyCount,
+                lastReplyCount = knockState.lastReplyCount
+            )
+        fun noteConfirmFailure(
+            reason: DoorKnockLogic.ConfirmFailure
+        ) {
+            // Unsettle + watchdog backoff: never retry a
+            // failed native confirmation tightly (B1).
+            knockState = DoorKnockLogic.unsettled(knockState)
+            val nowMs = SystemClock.elapsedRealtime()
+            nextWatchdogAtMs = maxOf(
+                nextWatchdogAtMs, nowMs +
+                    DoorKnockLogic.WATCHDOG_INTERVAL_MS
+            )
+            val category = when (reason) {
+                DoorKnockLogic.ConfirmFailure
+                    .SAME_AS_BASELINE,
+                DoorKnockLogic.ConfirmFailure.EMPTY_REPLY ->
+                    "STALE"
+                DoorKnockLogic.ConfirmFailure.READ_FAILED,
+                DoorKnockLogic.ConfirmFailure
+                    .GENERATING_UNKNOWN ->
+                    "UNREADABLE"
+                else -> ""
             }
-            missingWebViewPolls = 0
-            // 1.3.6-bos: an approval card mid-work pauses the
-            // wait on the home panel instead of timing out or
-            // cancelling; deadlines shift by the blocked time.
-            val approvalPollStartMs =
-                SystemClock.elapsedRealtime()
-            val approvalCard = if (approvalCheckDisabled) {
+            if (category.isEmpty()) {
+                logCourierEvent(
+                    "WORKER_CONFIRM_FAIL ${worker.label} " +
+                        reason.name
+                )
+                return
+            }
+            if (category != confirmFailCategory) {
+                confirmFailCategory = category
+                confirmFailCount = 0
+                confirmFailFirstAtMs = nowMs
+            }
+            confirmFailCount++
+            logCourierEvent(
+                "WORKER_CONFIRM_FAIL ${worker.label} " +
+                    reason.name + " n=" + confirmFailCount
+            )
+            fatalConfirmDecision = DoorKnockLogic
+                .confirmFailureDecision(
+                    reason = reason,
+                    consecutiveFailures = confirmFailCount,
+                    spanMs = nowMs - confirmFailFirstAtMs
+                )
+        }
+        fun failWait(decision: DoorKnockLogic.Decision): String {
+            lastWorkerWaitFailureCode =
+                DoorKnockLogic.failureCode(decision)
+            lastWorkerWaitFailureMessage =
+                DoorKnockLogic.failureMessage(decision, worker.label)
+            logCourierEvent(
+                "WORKER_KNOCK_FAIL ${worker.label} " +
+                    lastWorkerWaitFailureCode
+            )
+            return ""
+        }
+        fun panelKnock(force: Boolean = false) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (!force &&
+                knockState.waitState == lastKnockPanelState &&
+                nowMs - lastKnockPanelAtMs < 5_000L
+            ) {
+                return
+            }
+            lastKnockPanelAtMs = nowMs
+            lastKnockPanelState = knockState.waitState
+            val message = DoorKnockLogic.panelMessage(
+                label = worker.label,
+                state = knockState,
+                lastMovementClock = clockTextForElapsed(
+                    knockState.lastMovementAtMs
+                )
+            )
+            updateCourierUiState(
+                stage = CourierStage.WAITING_WORKER,
+                message = message,
+                activeAccount = worker,
+                logEvent = false
+            )
+            if (taskIndex != null) {
+                updateCourierTaskUi(
+                    taskIndex, CourierTaskStatus.RUNNING,
+                    detail = message,
+                    workerLabel = worker.label,
+                    logEvent = false
+                )
+            }
+        }
+        suspend fun confirmStableReply(): String? {
+            if (epochChanged()) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.EPOCH_CHANGED
+                )
+                return null
+            }
+            val text = readReplyOrNullSuspend(
+                workerId, isBoss = false, timeoutMs = 10_000L
+            )
+            if (text == null) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.READ_FAILED
+                )
+                return null
+            }
+            if (epochChanged()) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.EPOCH_CHANGED
+                )
+                return null
+            }
+            val generating = isGeneratingStateSuspend(
+                workerId, isBoss = false, timeoutMs = 5_000L
+            )
+            // QC2-4: unknown (null) is not "not generating".
+            // Both checks must answer explicit false; null
+            // is a named failure with watchdog backoff
+            // (noteConfirmFailure), never an accept.
+            if (generating == null) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure
+                        .GENERATING_UNKNOWN
+                )
+                return null
+            }
+            if (generating == true) {
+                knockState = DoorKnockLogic.onEvent(
+                    knockState,
+                    DoorKnockLogic.KnockEvent(
+                        kind = DoorKnockLogic.KnockKind
+                            .GENERATING_STARTED,
+                        generating = true
+                    ),
+                    SystemClock.elapsedRealtime()
+                )
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.GENERATING
+                )
+                return null
+            }
+            // QC1 M1: unknown (null) baseline never
+            // accepts; empty trusted baseline needs extra
+            // evidence; otherwise text must differ.
+            if (text.isBlank()) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.EMPTY_REPLY
+                )
+                return null
+            }
+            if (postSendBaseline == null) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure
+                        .BASELINE_UNKNOWN
+                )
+                return null
+            }
+            if (!DoorKnockLogic.confirmGate(
+                    baseline = postSendBaseline,
+                    text = text,
+                    extraEvidence = extraEvidence()
+                )
+            ) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure
+                        .SAME_AS_BASELINE
+                )
+                return null
+            }
+            // JS already waited 4s quiet (stable) or the
+            // stopped-quiet gate did (M2); one native
+            // confirmation read guards a missed mutation.
+            delay(1_200L)
+            if (epochChanged()) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.EPOCH_CHANGED
+                )
+                return null
+            }
+            val confirmText = readReplyOrNullSuspend(
+                workerId, isBoss = false, timeoutMs = 10_000L
+            )
+            if (confirmText == null) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.READ_FAILED
+                )
+                return null
+            }
+            if (confirmText != text) {
+                knockState = DoorKnockLogic.onEvent(
+                    knockState,
+                    DoorKnockLogic.KnockEvent(
+                        kind = DoorKnockLogic.KnockKind
+                            .REPLY_CHANGED,
+                        generating = generating,
+                        replyChanged = true,
+                        replyLen = confirmText.length
+                    ),
+                    SystemClock.elapsedRealtime()
+                )
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure
+                        .CHANGED_DURING_CONFIRM
+                )
+                return null
+            }
+            val generatingAgain = isGeneratingStateSuspend(
+                workerId, isBoss = false, timeoutMs = 5_000L
+            )
+            if (generatingAgain == null) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure
+                        .GENERATING_UNKNOWN
+                )
+                return null
+            }
+            if (generatingAgain == true) {
+                noteConfirmFailure(
+                    DoorKnockLogic.ConfirmFailure.GENERATING
+                )
+                return null
+            }
+            confirmFailCount = 0
+            confirmFailCategory = ""
+            return text
+        }
+        suspend fun awaitApprovalIfCard(): Boolean {
+            // 1.3.6-bos: an approval card mid-work pauses
+            // the wait on the home panel instead of timing
+            // out or cancelling; deadlines shift by the
+            // blocked time. False = wait must end (cancel
+            // or approval cap; task delivered-ambiguous).
+            var card = if (approvalCheckDisabled) {
                 null
             } else {
                 refreshApprovalCard(worker)
             }
-            if (approvalCard != null &&
+            if (card != null &&
                 (approvalUnknownCounts[worker.id] ?: 0) >= 10
             ) {
-                // Stale card + dead JS must not block reading a
+                // Stale card + dead JS must not block a
                 // reply that may already exist.
                 approvalCheckDisabled = true
+                card = null
             }
-            if (approvalCard != null && !approvalCheckDisabled) {
-                if (!approvalPanelShown) {
-                    approvalPanelShown = true
-                    updateCourierUiState(
-                        stage = CourierStage.WAITING_APPROVAL,
-                        message = "Butuh izin di ${worker.label} — " +
-                            "putuskan di panel izin beranda, kurir " +
-                            "lanjut otomatis.",
-                        activeAccount = worker
+            if (card == null) {
+                if (approvalPanelShown) {
+                    approvalPanelShown = false
+                    setWorkStatus(
+                        worker.id, ProfileWorkStatus.WORKING
                     )
-                    if (taskIndex != null) {
-                        updateCourierTaskUi(
-                            taskIndex, CourierTaskStatus.RUNNING,
-                            detail = "Menunggu izin di " +
-                                worker.label,
-                            workerLabel = worker.label
-                        )
-                    }
+                    panelKnock(force = true)
                 }
-                val blockedMs = 2_000L +
-                    (SystemClock.elapsedRealtime() -
-                        approvalPollStartMs)
-                if (approvalWaitMs < 1_800_000L) {
-                    deadlineMs += blockedMs
-                    hardDeadlineMs += blockedMs
-                    approvalWaitMs += blockedMs
-                } else {
-                    // Cap reached: the task WAS delivered, so
-                    // the caller must treat it delivered-
-                    // ambiguous, never re-queue it.
-                    lastWaitApprovalCapExceeded = true
-                    return ""
-                }
-                stablePolls = 0
-                continue
+                return true
             }
-            if (approvalPanelShown) {
-                approvalPanelShown = false
+            if (!approvalPanelShown) {
+                approvalPanelShown = true
                 updateCourierUiState(
-                    stage = CourierStage.WAITING_WORKER,
-                    message = "Menunggu balasan ${worker.label} — " +
-                        "boleh keluar dan pantau dari halaman utama.",
+                    stage = CourierStage.WAITING_APPROVAL,
+                    message = "Butuh izin di ${worker.label} — " +
+                        "putuskan di panel izin beranda, kurir " +
+                        "lanjut otomatis. Waktu izin tidak " +
+                        "memakan batas tunggu (maks +30 menit).",
                     activeAccount = worker
+                )
+                logCourierEvent(
+                    "APPROVAL_WAIT_START ${worker.label} " +
+                        "capPlusMax30m"
                 )
                 if (taskIndex != null) {
                     updateCourierTaskUi(
                         taskIndex, CourierTaskStatus.RUNNING,
-                        detail = "Menunggu balasan",
+                        detail = "Menunggu izin di " +
+                            worker.label,
                         workerLabel = worker.label
                     )
                 }
-                setWorkStatus(worker.id, ProfileWorkStatus.WORKING)
             }
-            // Minor 9: poll reads are capped by the time left
-            // to the current deadline (and the 10-minute hard
-            // cap), instead of each overshooting by up to 10s.
-            var remainingMs = minOf(
-                deadlineMs, hardDeadlineMs
-            ) - SystemClock.elapsedRealtime()
-            if (remainingMs <= 0) break
-            val text = readReplyOrNullSuspend(
+            while (card != null) {
+                if (!currentCoroutineContext().isActive) {
+                    return false
+                }
+                if (epochChanged()) return false
+                // QC1 minor: approval refresh 4s (was
+                // 2s), FGS sync throttled to 15s.
+                val approvalNowMs =
+                    SystemClock.elapsedRealtime()
+                if (approvalNowMs - lastApprovalFgsSyncMs >=
+                    15_000L
+                ) {
+                    lastApprovalFgsSyncMs = approvalNowMs
+                    syncForegroundService()
+                }
+                val blockedStartMs =
+                    SystemClock.elapsedRealtime()
+                delay(4_000L)
+                val blockedMs = SystemClock.elapsedRealtime() -
+                    blockedStartMs
+                if (approvalWaitMs < 1_800_000L) {
+                    knockState = DoorKnockLogic
+                        .shiftForApproval(knockState, blockedMs)
+                    nextWatchdogAtMs += blockedMs
+                    approvalWaitMs += blockedMs
+                } else {
+                    lastWaitApprovalCapExceeded = true
+                    return false
+                }
+                card = refreshApprovalCard(worker)
+                if (card != null &&
+                    (approvalUnknownCounts[worker.id] ?: 0) >= 10
+                ) {
+                    approvalCheckDisabled = true
+                    card = null
+                }
+            }
+            approvalPanelShown = false
+            setWorkStatus(worker.id, ProfileWorkStatus.WORKING)
+            panelKnock(force = true)
+            return true
+        }
+        try {
+            val installResult = installDoorKnockSuspend(
                 workerId, isBoss = false,
-                timeoutMs = minOf(10_000L, remainingMs)
-            ) ?: ""
-            if (epochChanged()) return ""
-            remainingMs = hardDeadlineMs - SystemClock.elapsedRealtime()
-            if (remainingMs <= 0) break
-            val generating = isGeneratingSuspend(
-                workerId, isBoss = false,
-                timeoutMs = minOf(10_000L, remainingMs)
+                token = knockToken, probe = knockProbe
             )
-            if (epochChanged()) return ""
-            // Render tasks (MP4) can take far over 180s: keep
-            // waiting while the worker is still generating, up
-            // to ~10 minutes, instead of declaring failure and
-            // duplicating the task on the next run.
-            if (generating &&
-                SystemClock.elapsedRealtime() + 10_000L >= deadlineMs &&
-                SystemClock.elapsedRealtime() < hardDeadlineMs
-            ) {
-                deadlineMs = minOf(
-                    SystemClock.elapsedRealtime() + 60_000L,
-                    hardDeadlineMs
+            logCourierEvent(
+                "WORKER_KNOCK_INSTALL ${worker.label} " +
+                    installResult
+            )
+            doorKnockSnapshotSuspend(
+                workerId, isBoss = false,
+                token = knockToken, probe = knockProbe
+            )?.let { snapshot ->
+                val event = knockEventFromSnapshot(
+                    DoorKnockLogic.KnockKind.INSTALLED,
+                    snapshot,
+                    replyChanged = false
+                )
+                lastKnockReplyHash = event.replyHash
+                lastWatchdogReplyHash = event.replyHash
+                // QC3 Major2: install snapshot is only the
+                // fallback comparator when the pre-send
+                // snapshot was unknown. When pre-send is
+                // known it must NOT be overwritten here —
+                // a fast reply already sits in this install
+                // snapshot, so overwriting would erase the
+                // count-rise/hash-change proof. Wrong-host
+                // install snapshots (hostOk=0) never fill
+                // the comparator either.
+                if (evidenceBaseReplyCount < 0 &&
+                    snapshot.optInt("hostOk", 0) == 1
+                ) {
+                    evidenceBaseReplyHash = event.replyHash
+                    evidenceBaseReplyCount =
+                        event.replyCount ?: -1
+                }
+                knockState = DoorKnockLogic.onEvent(
+                    knockState, event,
+                    SystemClock.elapsedRealtime()
+                )
+                logDoorKnock(worker.label, event, knockState)
+                // QC1 M1: a reply already present at
+                // install (finished before the observer
+                // existed) gets an early watchdog after
+                // the quiet window instead of waiting 45s
+                // — confirmation still needs stable hash +
+                // trusted-baseline evidence there.
+                val baseline = postSendBaseline
+                if (event.generating == false &&
+                    (event.replyLen ?: 0) > 0 &&
+                    baseline != null &&
+                    (baseline.isEmpty() ||
+                        event.replyHash !=
+                        DoorKnockLogic.replyHash(
+                            baseline.trim()
+                        ))
+                ) {
+                    nextWatchdogAtMs = minOf(
+                        nextWatchdogAtMs,
+                        SystemClock.elapsedRealtime() +
+                            DoorKnockLogic.STABLE_QUIET_MS +
+                            500L
+                    )
+                }
+            }
+            if (postSendBaseline == null) {
+                // Seed once after the send (QC3 #13): only
+                // a later change from this text is accepted.
+                // QC1 M1: a seed timeout stays UNKNOWN
+                // (null) and is retried on the watchdog —
+                // it must never become "" (empty chat),
+                // which could accept the old reply.
+                postSendBaseline = readReplyOrNullSuspend(
+                    workerId, isBoss = false,
+                    timeoutMs = 5_000L
+                )
+                if (postSendBaseline == null) {
+                    logCourierEvent(
+                        "WORKER_SEED_UNKNOWN ${worker.label}"
+                    )
+                }
+            }
+            panelKnock(force = true)
+            while (true) {
+                if (!currentCoroutineContext().isActive) {
+                    return ""
+                }
+                if (epochChanged()) {
+                    lastWorkerWaitFailureCode = "RENDERER_GONE"
+                    return ""
+                }
+                val decisionNowMs =
+                    SystemClock.elapsedRealtime()
+                val decision = DoorKnockLogic.decide(
+                    state = knockState,
+                    nowMs = decisionNowMs,
+                    silenceLimitMs =
+                        DoorKnockLogic.WORKER_SILENCE_LIMIT_MS,
+                    hardLimitMs =
+                        DoorKnockLogic.WORKER_HARD_LIMIT_MS,
+                    generatingExtendsSilence = true
+                )
+                if (decision !=
+                    DoorKnockLogic.Decision.CONTINUE &&
+                    decision != DoorKnockLogic.Decision.SETTLED
+                ) {
+                    return failWait(decision)
+                }
+                val stoppedDueMs = stoppedAtMs?.let {
+                    DoorKnockLogic.stoppedConfirmAtMs(
+                        it, knockState.lastReplyChangeAtMs
+                    )
+                }
+                val waitMs = minOf(
+                    nextWatchdogAtMs - decisionNowMs,
+                    DoorKnockLogic.msUntilDecision(
+                        state = knockState,
+                        nowMs = decisionNowMs,
+                        silenceLimitMs =
+                            DoorKnockLogic
+                                .WORKER_SILENCE_LIMIT_MS,
+                        hardLimitMs =
+                            DoorKnockLogic.WORKER_HARD_LIMIT_MS,
+                        generatingExtendsSilence = true
+                    ),
+                    stoppedDueMs?.minus(decisionNowMs)
+                        ?: Long.MAX_VALUE
+                ).coerceIn(
+                    250L,
+                    DoorKnockLogic.WATCHDOG_INTERVAL_MS
+                )
+                val knockEvent = withTimeoutOrNull(waitMs) {
+                    knockChannel.receive()
+                }
+                if (knockEvent == null) {
+                    // QC1 M2: GENERATING_STOPPED quiet gate
+                    // due before the watchdog — confirm only
+                    // after >=4s total quiet, never on the
+                    // stop signal alone (mid-stream pause).
+                    val stopped = stoppedAtMs
+                    if (stopped != null &&
+                        DoorKnockLogic.stoppedConfirmDue(
+                            stopped,
+                            knockState.lastReplyChangeAtMs,
+                            SystemClock.elapsedRealtime()
+                        ) &&
+                        SystemClock.elapsedRealtime() <
+                        nextWatchdogAtMs
+                    ) {
+                        stoppedAtMs = null
+                        confirmStableReply()?.let { return it }
+                        fatalConfirmDecision?.let {
+                            return failWait(it)
+                        }
+                        panelKnock()
+                        continue
+                    }
+                    // 45s watchdog: FGS cross-check, warm /
+                    // epoch guard, approval card, snapshot
+                    // (reinstalls observer after navigation),
+                    // stable confirmation, panel clock.
+                    nextWatchdogAtMs =
+                        SystemClock.elapsedRealtime() +
+                            DoorKnockLogic.WATCHDOG_INTERVAL_MS
+                    syncForegroundService()
+                    if (epochChanged()) {
+                        lastWorkerWaitFailureCode =
+                            "RENDERER_GONE"
+                        return ""
+                    }
+                    if (workerId !in
+                        webViewManager.warmAccountIds
+                    ) {
+                        missingWebViewWatchdogs++
+                        if (missingWebViewWatchdogs >= 2 ||
+                            rendererDeadAccountId == workerId
+                        ) {
+                            lastWorkerWaitFailureCode =
+                                "WEBVIEW_MISSING"
+                            lastWorkerWaitFailureMessage =
+                                "Halaman ${worker.label} tidak " +
+                                    "lagi hangat — cek chat " +
+                                    "${worker.label} sebelum " +
+                                    "menjalankan lagi."
+                            return ""
+                        }
+                        continue
+                    }
+                    missingWebViewWatchdogs = 0
+                    lastApprovalCheckAtMs =
+                        SystemClock.elapsedRealtime()
+                    if (!awaitApprovalIfCard()) return ""
+                    if (epochChanged()) {
+                        lastWorkerWaitFailureCode =
+                            "RENDERER_GONE"
+                        return ""
+                    }
+                    if (postSendBaseline == null) {
+                        // QC1 M1: seed retry — unknown stays
+                        // unknown until a read succeeds.
+                        postSendBaseline = readReplyOrNullSuspend(
+                            workerId, isBoss = false,
+                            timeoutMs = 5_000L
+                        )
+                        logCourierEvent(
+                            "WORKER_SEED_RETRY ${worker.label} " +
+                                if (postSendBaseline == null) {
+                                    "unknown"
+                                } else {
+                                    "seeded"
+                                }
+                        )
+                    }
+                    val snapshot = doorKnockSnapshotSuspend(
+                        workerId, isBoss = false,
+                        token = knockToken, probe = knockProbe
+                    )
+                    if (snapshot != null) {
+                        val hash =
+                            snapshot.optString("replyHash")
+                        val replyChanged =
+                            hash.isNotBlank() &&
+                                lastKnockReplyHash.isNotBlank() &&
+                                hash != lastKnockReplyHash
+                        val event = knockEventFromSnapshot(
+                            DoorKnockLogic.KnockKind.WATCHDOG,
+                            snapshot,
+                            replyChanged = replyChanged
+                        )
+                        val hashUnchangedSinceWatchdog =
+                            hash.isNotBlank() &&
+                                hash == lastWatchdogReplyHash
+                        lastKnockReplyHash = hash
+                        lastWatchdogReplyHash = hash
+                        knockState = DoorKnockLogic.onEvent(
+                            knockState, event,
+                            SystemClock.elapsedRealtime()
+                        )
+                        logDoorKnock(
+                            worker.label, event, knockState
+                        )
+                        // QC1 M1: confirm when the observer
+                        // missed the stable knock (reply
+                        // changed + hash unchanged), OR when
+                        // the reply finished before the
+                        // observer existed (replyChangedEver
+                        // false) but generating is false, the
+                        // hash is stable for the quiet
+                        // window and the text provably
+                        // differs from a trusted baseline
+                        // (empty baseline needs extra
+                        // evidence; unknown baseline never).
+                        val baseline = postSendBaseline
+                        val watchdogEvidence = DoorKnockLogic
+                            .watchdogCanConfirm(
+                                state = knockState,
+                                baselineTrusted =
+                                    baseline != null,
+                                baselineEmpty =
+                                    baseline?.isEmpty() == true,
+                                hashDiffersFromBaseline =
+                                    baseline != null &&
+                                        hash.isNotBlank() &&
+                                        hash != DoorKnockLogic
+                                            .replyHash(
+                                                baseline.trim()
+                                            ),
+                                extraEvidence =
+                                    extraEvidence(),
+                                nowMs = SystemClock
+                                    .elapsedRealtime()
+                            )
+                        if (event.generating == false &&
+                            hashUnchangedSinceWatchdog &&
+                            (knockState.replyChangedEver ||
+                                watchdogEvidence)
+                        ) {
+                            confirmStableReply()?.let {
+                                return it
+                            }
+                            fatalConfirmDecision?.let {
+                                return failWait(it)
+                            }
+                        }
+                    }
+                    panelKnock()
+                    continue
+                }
+                if (knockEvent.kind ==
+                    DoorKnockLogic.KnockKind.RENDERER_GONE
+                ) {
+                    lastWorkerWaitFailureCode = "RENDERER_GONE"
+                    logDoorKnock(
+                        worker.label, knockEvent, knockState
+                    )
+                    return ""
+                }
+                knockState = DoorKnockLogic.onEvent(
+                    knockState, knockEvent,
+                    SystemClock.elapsedRealtime()
+                )
+                if (knockEvent.replyHash.isNotBlank()) {
+                    lastKnockReplyHash = knockEvent.replyHash
+                }
+                logDoorKnock(
+                    worker.label, knockEvent, knockState
+                )
+                panelKnock()
+                val approvalCheckDue =
+                    knockEvent.kind ==
+                        DoorKnockLogic.KnockKind.ACTIVITY ||
+                        knockEvent.kind ==
+                        DoorKnockLogic.KnockKind
+                            .GENERATING_STARTED
+                if (approvalCheckDue &&
+                    SystemClock.elapsedRealtime() -
+                        lastApprovalCheckAtMs >= 5_000L
+                ) {
+                    lastApprovalCheckAtMs =
+                        SystemClock.elapsedRealtime()
+                    if (!awaitApprovalIfCard()) return ""
+                }
+                when (knockEvent.kind) {
+                    DoorKnockLogic.KnockKind.REPLY_CHANGED,
+                    DoorKnockLogic.KnockKind
+                        .GENERATING_STARTED -> {
+                        // Reply moved again: any stopped
+                        // quiet gate is void (M2).
+                        stoppedAtMs = null
+                    }
+                    DoorKnockLogic.KnockKind
+                        .GENERATING_STOPPED -> {
+                        // QC1 M2: do not confirm yet — arm
+                        // the >=4s total-quiet gate; the
+                        // loop wakes when it is due.
+                        if (knockState.replyChangedEver) {
+                            stoppedAtMs = SystemClock
+                                .elapsedRealtime()
+                        }
+                    }
+                    DoorKnockLogic.KnockKind.REPLY_STABLE -> {
+                        stoppedAtMs = null
+                        confirmStableReply()?.let { return it }
+                        fatalConfirmDecision?.let {
+                            return failWait(it)
+                        }
+                        panelKnock()
+                    }
+                    else -> Unit
+                }
+            }
+        } finally {
+            // QC1 M4: identity-checked wake cleanup.
+            unregisterDoorKnockWake(workerId, knockToken)
+            if (!epochChanged()) {
+                webViewManager.removeDoorKnock(
+                    workerId, knockToken
                 )
             }
-            if (!postSendSeeded) {
-                postSendBaseline = text
-                postSendSeeded = true
-                lastText = text
-                stablePolls = 0
-                continue
-            }
-            val isNewReply = text.isNotBlank() &&
-                (postSendBaseline.isNullOrEmpty() || text != postSendBaseline)
-            if (isNewReply && !generating) {
-                if (text == lastText) {
-                    stablePolls++
-                    if (stablePolls >= 5) return text
-                } else {
-                    stablePolls = 0
-                }
-            } else {
-                stablePolls = 0
-            }
-            lastText = text
+            knockChannel.close()
         }
-        return ""
     }
+
 
     private fun renameAccount(account: MuseAccount, newLabel: String) {
         // Boss rename is blocked: the courier matches workers by

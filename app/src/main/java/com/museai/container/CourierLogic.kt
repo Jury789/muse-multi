@@ -218,4 +218,137 @@ object CourierLogic {
         finalStageIsFailed: Boolean,
         ambiguousSend: Boolean
     ): Boolean = finalStageIsFailed && !ambiguousSend
+
+    // --------------------------------------------------------------
+    // 1.3.7-bos — honest stage progress, QC verdict, stop reason.
+    // --------------------------------------------------------------
+
+    /**
+     * Stage progress Ambri asked for: fixed milestones, never a
+     * fake smooth percent. 10 template/prompt sent, 30 Gemini
+     * writing, 40 queue ready, 60 Muse 1, 85 Muse 2 render,
+     * 95 Gemini QC, 100 LOLOS/done. Failed/cancelled keep the
+     * last honest milestone instead of jumping to 100.
+     */
+    fun progressPercent(
+        stageName: String,
+        activeWorkerLabel: String?,
+        qcPhase: Boolean,
+        previousPercent: Int
+    ): Int = when (stageName) {
+        "PREPARING" -> previousPercent
+        "SENDING_BOSS_PROMPT" -> 10
+        "WAITING_BOSS_REPLY" -> if (qcPhase) 95 else 30
+        "QUEUE_READY" -> 40
+        "BOSS_REPLY_DONE" -> if (qcPhase) 95 else 40
+        "SENDING_TO_WORKER", "WAITING_WORKER" ->
+            if (isSecondWorker(activeWorkerLabel)) 85 else 60
+        // Approval pause keeps the milestone already reached;
+        // it must not jump 40->60 or fall 95->60.
+        "WAITING_APPROVAL" -> previousPercent
+        "SENDING_SUMMARY" -> 95
+        "COMPLETED" -> 100
+        "CANCELLING", "FAILED", "CANCELLED" -> previousPercent
+        else -> previousPercent
+    }
+
+    fun progressLabel(percent: Int): String = when (percent) {
+        10 -> "Perintah terkirim ke Gemini"
+        30 -> "Gemini menulis tugas"
+        40 -> "Antrean tugas siap"
+        60 -> "Muse 1 bekerja"
+        85 -> "Muse 2 render / bekerja"
+        95 -> "QC Gemini"
+        100 -> "Selesai / LOLOS"
+        else -> "Tahap kurir"
+    }
+
+    fun isSecondWorker(label: String?): Boolean {
+        val clean = label.orEmpty().lowercase()
+            .replace(Regex("\\s+"), "")
+        return clean == "muse2"
+    }
+
+    /**
+     * QC verdict from a Gemini reply. Only a verdict token at
+     * the START of a line counts (optional bullet/bold/heading),
+     * so the word "revisi" inside a TUGAS line or mid-sentence
+     * never fakes a REVISI verdict. Returns "LOLOS", "REVISI"
+     * or null.
+     */
+    fun parseQcVerdict(replyText: String): String? {
+        for (rawLine in replyText.lineSequence()) {
+            val line = rawLine.trim()
+                .trimStart('#', '-', '*', '>', ' ', '\t')
+                .replace("**", "")
+                .trim()
+            var upper = line.uppercase()
+            // "Verdict: LOLOS" / "1. REVISI" forms.
+            upper = upper
+                .replace(Regex("^VERDICT\\s*:\\s*"), "")
+                .replace(Regex("^QC\\s*:\\s*"), "")
+                .replace(Regex("^[0-9]+[.)]\\s*"), "")
+            if (upper == "LOLOS" || upper.startsWith("LOLOS ") ||
+                upper.startsWith("LOLOS:") || upper.startsWith("LOLOS.") ||
+                upper.startsWith("LOLOS!") || upper.startsWith("LOLOS,")
+            ) return "LOLOS"
+            if (upper == "REVISI" || upper.startsWith("REVISI ") ||
+                upper.startsWith("REVISI:") || upper.startsWith("REVISI.") ||
+                upper.startsWith("REVISI!") || upper.startsWith("REVISI,")
+            ) return "REVISI"
+        }
+        return null
+    }
+
+    /**
+     * Why a courier run stopped, as a stable code for the panel
+     * and Salin Laporan Tes. 1.3.7: a run must never cancel
+     * silently again (kipas-mini, 2026-12-14: courier cancelled,
+     * no permission card, Muse 2 idle, no recorded cause).
+     */
+    fun courierStopReason(
+        background: Boolean,
+        cancelRequested: Boolean,
+        approvalBlocked: Boolean,
+        exceptionName: String?
+    ): String = when {
+        background -> "BACKGROUND"
+        cancelRequested -> "USER_CANCEL"
+        approvalBlocked -> "APPROVAL_BLOCKED"
+        !exceptionName.isNullOrBlank() -> "EXCEPTION:$exceptionName"
+        else -> "UNKNOWN_INTERRUPT"
+    }
+
+    fun courierStopExplanation(reason: String): String = when {
+        reason == "BACKGROUND" ->
+            "Aplikasi masuk background, jadi kurir dijeda."
+        reason == "USER_CANCEL" ->
+            "Kurir dibatalkan dari panel."
+        reason == "APPROVAL_BLOCKED" ->
+            "Kurir dijeda karena kartu izin belum diputuskan."
+        reason.startsWith("EXCEPTION:") ->
+            "Kurir berhenti karena error internal " +
+                "(${reason.removePrefix("EXCEPTION:")})."
+        else ->
+            "Kurir terputus tanpa sebab yang tercatat — " +
+                "salin laporan tes untuk diagnosis."
+    }
+
+    /**
+     * Whether the Boss reply is settled enough to act on:
+     * evidence the reply arrived (text changed from baseline,
+     * OR a fresh QC verdict, OR new queued tasks — a verdict
+     * identical to the previous reply, or already on screen
+     * when a background watch resumes, must still finish),
+     * text stable across polls, and generating clearly off.
+     */
+    fun bossWatchSettled(
+        replyChanged: Boolean,
+        verdictFresh: Boolean,
+        newPending: Int,
+        stableReplyPolls: Int,
+        notGeneratingPolls: Int
+    ): Boolean =
+        (replyChanged || verdictFresh || newPending > 0) &&
+            stableReplyPolls >= 3 && notGeneratingPolls >= 2
 }

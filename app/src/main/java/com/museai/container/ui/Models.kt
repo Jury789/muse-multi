@@ -121,6 +121,9 @@ enum class CourierStage(val label: String) {
     WAITING_APPROVAL("Menunggu izin"),
     SENDING_SUMMARY("Mengirim ringkasan ke Gemini"),
     SENDING_BOSS_PROMPT("Mengirim perintah ke Gemini"),
+    WAITING_BOSS_REPLY("Menunggu balasan Gemini"),
+    QUEUE_READY("Antrean tugas siap"),
+    BOSS_REPLY_DONE("Balasan Gemini selesai"),
     CANCELLING("Membatalkan kurir"),
     COMPLETED("Kurir selesai"),
     FAILED("Kurir gagal"),
@@ -161,7 +164,10 @@ data class CourierUiState(
     val running: Boolean = true,
     val canCancel: Boolean = true,
     /** Result links extracted from worker replies (MP4 first). */
-    val resultLinks: List<CourierResultLink> = emptyList()
+    val resultLinks: List<CourierResultLink> = emptyList(),
+    /** 1.3.7-bos honest stage progress (10/30/40/60/85/95/100). */
+    val progressPercent: Int = 0,
+    val progressLabel: String = ""
 )
 
 /**

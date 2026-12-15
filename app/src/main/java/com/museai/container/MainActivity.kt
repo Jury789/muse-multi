@@ -80,6 +80,9 @@ private const val BOSS_COURIER_PREFS = "boss_courier"
 private const val KEY_DISMISSED_BOSS_REPLIES = "dismissed_reply_fingerprints"
 private const val KEY_STASHED_SUMMARY = "stashed_summary_results"
 private const val KEY_COMPLETED_TASKS = "completed_courier_tasks"
+private const val KEY_COMPLETED_SOURCES = "completed_source_fingerprints"
+private const val KEY_PENDING_WATCH_QC = "pending_boss_watch_qc"
+private const val KEY_PENDING_WATCH_AT = "pending_boss_watch_at"
 
 class MainActivity : ComponentActivity() {
     private lateinit var accountRepository: AccountRepository
@@ -137,6 +140,11 @@ class MainActivity : ComponentActivity() {
     // Persisted dismissed reply fingerprints (oldest first, capped
     // in BossCourier.mergeDismissedFingerprints).
     private var dismissedBossReplyFingerprints: List<String> = emptyList()
+    // 1.3.7: source reply fingerprints of completed tasks,
+    // persisted so clearing completed after a restart still
+    // dismisses the reply that produced them (no re-queue).
+    private var completedSourceFingerprints: List<String> =
+        emptyList()
     private var courierJob: Job? = null
     private var courierRunning by mutableStateOf(false)
     // 1.3.4-bos — structured monitor-panel state. Survives the
@@ -176,6 +184,55 @@ class MainActivity : ComponentActivity() {
     // restored to their target URL before the next driven use.
     private val displacedAccountIds = mutableSetOf<String>()
     private var bossInstructionInFlight by mutableStateOf(false)
+    // 1.3.7-bos — Boss-reply watch. After a template/prompt or a
+    // courier summary is delivered, Gemini still has to write
+    // its reply. 1.3.6 detached the Boss WebView and paused the
+    // global timers at that point, so the reply observer never
+    // queued TUGAS until Ambri opened the Gemini profile by
+    // hand, and the Bos status fell back to Diam/siap. The watch
+    // keeps the Boss driven/awake on the home panel, status
+    // Sedang bekerja, until the queue/verdict lands or a bounded
+    // timeout/background/cancel ends it honestly.
+    private var bossReplyWatchJob: Job? = null
+    private var bossReplyWatchActive by mutableStateOf(false)
+    private var bossReplyWatchQc = false
+    private var bossReplyWatchGeneration = 0
+    private var pendingBossWatchSetAtMs: Long = 0L
+    private var suppressPendingWatchPersist = false
+    private var pendingBossWatchQc: Boolean? = null
+        set(value) {
+            field = value
+            if (suppressPendingWatchPersist) return
+            pendingBossWatchSetAtMs =
+                if (value == null) 0L
+                else System.currentTimeMillis()
+            runCatching {
+                val edit = getSharedPreferences(
+                    BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+                ).edit()
+                if (value == null) {
+                    edit.remove(KEY_PENDING_WATCH_QC)
+                        .remove(KEY_PENDING_WATCH_AT)
+                } else {
+                    edit.putBoolean(KEY_PENDING_WATCH_QC, value)
+                        .putLong(
+                            KEY_PENDING_WATCH_AT,
+                            System.currentTimeMillis()
+                        )
+                }
+                edit.commit()
+            }
+        }
+    private var lastBossQcVerdict: String? = null
+    private var lastBossQcVerdictAtMs: Long = 0L
+    // 1.3.7-bos — structured courier event log + stop reason, so
+    // a cancelled run always says why (kipas-mini cancelled with
+    // no card and no recorded cause). App-generated wording and
+    // stage/result codes only; never chat content.
+    private val courierEventLog = mutableListOf<String>()
+    private var courierLogStartedAtMs: Long = 0L
+    private var lastCourierStopReason: String = ""
+    private var lastCourierExceptionName: String? = null
     // 1.3.5-bos — last safe composer diagnostic + last panel
     // error, for the specific panel wording and Salin Laporan Tes.
     private var lastComposerDiagnostic by mutableStateOf<ComposerDiagnostic?>(null)
@@ -219,6 +276,27 @@ class MainActivity : ComponentActivity() {
         accountRepository = AccountRepository(this)
         dismissedBossReplyFingerprints = loadDismissedBossReplyFingerprints()
         loadPersistedCourierMemory()
+        // Resume a Boss-reply watch interrupted by process
+        // death in background (30-minute expiry).
+        runCatching {
+            val prefs = getSharedPreferences(
+                BOSS_COURIER_PREFS, Context.MODE_PRIVATE
+            )
+            val at = prefs.getLong(KEY_PENDING_WATCH_AT, 0L)
+            if (prefs.contains(KEY_PENDING_WATCH_QC) &&
+                System.currentTimeMillis() - at < 1_800_000L
+            ) {
+                // Load without refreshing the expiry timestamp.
+                suppressPendingWatchPersist = true
+                pendingBossWatchQc =
+                    prefs.getBoolean(KEY_PENDING_WATCH_QC, false)
+                pendingBossWatchSetAtMs = at
+                suppressPendingWatchPersist = false
+            } else if (prefs.contains(KEY_PENDING_WATCH_QC)) {
+                prefs.edit().remove(KEY_PENDING_WATCH_QC)
+                    .remove(KEY_PENDING_WATCH_AT).commit()
+            }
+        }
         telemetryCollector = TelemetryCollector(this)
         accounts = accountRepository.loadAccounts()
         dailyActivity = accountRepository.loadRecentDailyActivity()
@@ -264,7 +342,8 @@ class MainActivity : ComponentActivity() {
                   // never wakes a WebView (heat fix preserved).
                   LaunchedEffect(
                       activeAccountId, courierRunning,
-                      bossInstructionInFlight, isAppForeground
+                      bossInstructionInFlight, bossReplyWatchActive,
+                      isAppForeground
                   ) {
                       while (activeAccountId == null) {
                           if (isAppForeground) {
@@ -290,7 +369,7 @@ class MainActivity : ComponentActivity() {
                         it.id in drivenAccountIds
                     }
                     if (drivenAccount != null &&
-                        (courierRunning || bossInstructionInFlight)
+                        (courierRunning || bossInstructionInFlight || bossReplyWatchActive)
                     ) {
                         key(drivenAccount.id, drivenRenderEpoch) {
                             DrivenWebViewHost(drivenAccount)
@@ -304,6 +383,7 @@ class MainActivity : ComponentActivity() {
                         bossStashedSummaryCount = stashedSummaryCount,
                         courierRunning = courierRunning,
                         bossPromptInFlight = bossInstructionInFlight,
+                        bossWatchActive = bossReplyWatchActive,
                         courierUiState = courierUiState,
                         approvalCards = approvalCards.values
                             .sortedBy { it.accountLabel },
@@ -317,7 +397,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onCancelCourier = { cancelCourierOrPrompt() },
                         onDismissCourierPanel = {
-                            if (!courierRunning && !bossInstructionInFlight) {
+                            if (!courierRunning && !bossInstructionInFlight && !bossReplyWatchActive) {
                                 courierUiState = null
                             }
                         },
@@ -348,6 +428,8 @@ class MainActivity : ComponentActivity() {
                         onRunBossCourier = { startBossCourierRun(rerunCompleted = false) },
                         onRunBossCourierRerun = { startBossCourierRun(rerunCompleted = true) },
                         onClearBossPendingTasks = { clearBossPendingTasks() },
+                        onClearBossCompletedTasks = { clearBossCompletedTasks() },
+                        onClearStashedSummary = { clearStashedSummary() },
                         onSendBossInstruction = { sendBossInstruction() },
                         onSendMotionGraphicTemplate = { theme, duration, cta ->
                             sendMotionGraphicTemplate(theme, duration, cta)
@@ -404,7 +486,7 @@ class MainActivity : ComponentActivity() {
                         onSwitchAccount = { nextAccount ->
                             manualOpenAccount(nextAccount)
                         },
-                        navigationLocked = courierRunning || bossInstructionInFlight,
+                        navigationLocked = courierRunning || bossInstructionInFlight || bossReplyWatchActive,
                         onNavigationLocked = { bossBusyToast() },
                         keepWebViewAwake = activeAccount.id in drivenAccountIds,
                         onSyncUsage = { webView ->
@@ -526,7 +608,7 @@ class MainActivity : ComponentActivity() {
                     // once generation ends. Stage switches keep
                     // courierRunning/bossInstructionInFlight true,
                     // so the previous profile still pauses (heat).
-                    if (!courierRunning && !bossInstructionInFlight &&
+                    if (!courierRunning && !bossInstructionInFlight && !bossReplyWatchActive &&
                         isAppForeground
                     ) {
                         webViewManager.resumeCourierWebView(account.id)
@@ -582,7 +664,7 @@ class MainActivity : ComponentActivity() {
             webViewRenderEpoch++
             return
         }
-        val driven = (courierRunning || bossInstructionInFlight) &&
+        val driven = (courierRunning || bossInstructionInFlight || bossReplyWatchActive) &&
             account.id in drivenAccountIds
         if (!driven) return
         if (CourierLogic.shouldRecreateRenderer(rendererRecreatesThisRun)) {
@@ -626,7 +708,7 @@ class MainActivity : ComponentActivity() {
     private fun copyTestReport() {
         val versionName = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull() ?: "1.3.6-bos"
+        }.getOrNull() ?: "1.3.7-bos"
         val timeText = SimpleDateFormat(
             "yyyy-MM-dd HH:mm:ss z", Locale.US
         ).format(Date())
@@ -670,6 +752,15 @@ class MainActivity : ComponentActivity() {
                     (profileWorkStatus[account.id]
                         ?: ProfileWorkStatus.IDLE).label
             },
+            courierLogLines = courierEventLog.toList() +
+                if (lastCourierStopReason.isNotBlank()) {
+                    listOf(
+                        "STOP_REASON $lastCourierStopReason"
+                    )
+                } else {
+                    emptyList()
+                },
+            progressPercent = panel?.progressPercent,
             approvalLines = approvalCards.values.map { card ->
                 "${card.accountLabel}: situs " +
                     card.site.ifBlank { "(tidak terbaca)" } +
@@ -706,6 +797,7 @@ class MainActivity : ComponentActivity() {
         } else {
             refreshTelemetry(probeNetwork = false, checkCookies = true)
         }
+        maybeResumePendingBossWatch()
     }
 
     override fun onPause() {
@@ -726,6 +818,26 @@ class MainActivity : ComponentActivity() {
         if (bossInstructionInFlight) {
             courierInterruptedByBackground = true
             bossInstructionJob?.cancel()
+        }
+        if (bossReplyWatchActive) {
+            // Watch is foreground-only (heat); say so on the
+            // panel instead of silently dropping the reply wait.
+            logCourierEvent("WATCH_PAUSED_BACKGROUND")
+            pendingBossWatchQc = bossReplyWatchQc
+            bossReplyWatchGeneration++
+            bossReplyWatchJob?.cancel()
+            bossReplyWatchActive = false
+            setWorkStatus(
+                accounts.firstOrNull { it.isBoss }?.id ?: "",
+                ProfileWorkStatus.IDLE
+            )
+            updateCourierUiState(
+                stage = CourierStage.CANCELLED,
+                message = "Pemantauan balasan Gemini dijeda karena " +
+                    "aplikasi ke background. Buka lagi aplikasi / " +
+                    "profil Bos supaya antrean tugas muncul.",
+                running = false
+            )
         }
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
@@ -751,7 +863,9 @@ class MainActivity : ComponentActivity() {
                 telemetryCollector.collectLocalSnapshot(
                     multiProfileSupported = webViewManager.isMultiProfileSupported,
                     warmWebViewCount = webViewManager.warmCount,
-                    cookieProfileCount = detectedCookies.size,
+                    cookieProfileCount = detectedCookies.count { id ->
+                        accounts.any { it.id == id && !it.isBoss }
+                    },
                     previous = telemetry
                 )
             }
@@ -831,7 +945,7 @@ class MainActivity : ComponentActivity() {
      * or fights the driven WebView/composer mid-run.
      */
     private fun bossBusyToast(): Boolean {
-        if (!courierRunning && !bossInstructionInFlight) return false
+        if (!courierRunning && !bossInstructionInFlight && !bossReplyWatchActive) return false
         Toast.makeText(
             this,
             "Kurir Bos sedang berjalan — pantau atau batalkan dari " +
@@ -843,6 +957,9 @@ class MainActivity : ComponentActivity() {
 
     /** Manual profile open, safe while the courier runs. */
     private fun manualOpenAccount(target: MuseAccount) {
+        // 1.3.7: the reply watch alone never traps navigation;
+        // Ambri may open a worker while Gemini writes. The watch
+        // resumes queue detection when he returns home.
         if (courierRunning || bossInstructionInFlight) {
             val drivenId = courierUiState?.activeAccountId
             if (target.id == drivenId) {
@@ -936,7 +1053,7 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
-        if (courierRunning || bossInstructionInFlight) {
+        if (courierRunning || bossInstructionInFlight || bossReplyWatchActive) {
             Toast.makeText(
                 this,
                 "Kurir masih berjalan — link hasil bisa dibuka " +
@@ -991,6 +1108,7 @@ class MainActivity : ComponentActivity() {
     private fun scheduleHomeWebViewRest(
         clearlyFailedOverride: Boolean? = null
     ) {
+        if (bossReplyWatchActive) return
         homeRestJob?.cancel()
         if (activeAccountId != null) {
             // Ambri is watching a profile: pause the others only,
@@ -1038,11 +1156,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (isAppForeground && activeAccountId == null &&
-                !courierRunning && !bossInstructionInFlight
+                !courierRunning && !bossInstructionInFlight && !bossReplyWatchActive
             ) {
                 webViewManager.pauseAllWebViews()
             }
         }
+    }
+
+    private fun logCourierEvent(event: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (courierLogStartedAtMs == 0L) courierLogStartedAtMs = now
+        val atSeconds = ((now - courierLogStartedAtMs) / 1000L)
+            .coerceAtLeast(0L)
+        courierEventLog += "+${atSeconds}s " +
+            event.replace(Regex("\\s+"), " ").take(160)
+        while (courierEventLog.size > 40) courierEventLog.removeAt(0)
+    }
+
+    private fun resetCourierLog() {
+        courierEventLog.clear()
+        courierLogStartedAtMs = SystemClock.elapsedRealtime()
+        lastCourierStopReason = ""
+        lastCourierExceptionName = null
     }
 
     private fun updateCourierUiState(
@@ -1051,9 +1186,31 @@ class MainActivity : ComponentActivity() {
         tasks: List<CourierTaskUiState>? = null,
         activeAccount: MuseAccount? = null,
         running: Boolean = true,
-        canCancel: Boolean = true
+        canCancel: Boolean = true,
+        progressPercentOverride: Int? = null,
+        progressLabelOverride: String? = null
     ) {
         val previous = courierUiState
+        val rawPercent = progressPercentOverride ?: CourierLogic
+            .progressPercent(
+                stageName = stage.name,
+                activeWorkerLabel = activeAccount?.label
+                    ?: previous?.activeAccountLabel,
+                qcPhase = bossReplyWatchQc ||
+                    stage == CourierStage.SENDING_SUMMARY,
+                previousPercent = previous?.progressPercent ?: 0
+            )
+        // Monotonic within a run: Muse 2 (85) before Muse 1
+        // must not rewind the bar; explicit overrides for a
+        // fresh watch phase still apply via a reset panel.
+        val percent = if (progressPercentOverride != null) {
+            rawPercent
+        } else {
+            maxOf(rawPercent, previous?.progressPercent ?: 0)
+        }
+        logCourierEvent(
+            "STAGE ${stage.name} $percent% — $message"
+        )
         courierUiState = CourierUiState(
             stage = stage,
             message = message,
@@ -1067,7 +1224,10 @@ class MainActivity : ComponentActivity() {
                 ?: previous?.activeAccountLabel,
             running = running,
             canCancel = canCancel && running,
-            resultLinks = previous?.resultLinks ?: emptyList()
+            resultLinks = previous?.resultLinks ?: emptyList(),
+            progressPercent = percent,
+            progressLabel = progressLabelOverride
+                ?: CourierLogic.progressLabel(percent)
         )
         if (!running && (stage == CourierStage.FAILED ||
                 stage == CourierStage.CANCELLED)
@@ -1111,8 +1271,415 @@ class MainActivity : ComponentActivity() {
             }
         }
         courierUiState = previous.copy(tasks = updatedTasks)
+        val task = updatedTasks.getOrNull(index)
+        if (task != null) {
+            logCourierEvent(
+                "TASK ${task.workerLabel} ${task.status.name}" +
+                    if (task.detail.isNotBlank()) {
+                        " — ${task.detail}"
+                    } else {
+                        ""
+                    }
+            )
+        }
     }
 
+    /**
+     * 1.3.7-bos — keep the Boss WebView driven/awake after a
+     * delivered prompt/template ([qcPhase]=false, progress
+     * 10 -> 30 -> 40) or courier summary ([qcPhase]=true,
+     * progress 95 -> 100 on LOLOS) until Gemini's reply queues
+     * TUGAS / lands a verdict / clearly settles. Bounded at
+     * 10 minutes; background and panel cancel end it with an
+     * honest panel message, never silently.
+     */
+    private fun maybeResumePendingBossWatch() {
+        val pendingQc = pendingBossWatchQc ?: return
+        if (pendingBossWatchSetAtMs > 0L &&
+            System.currentTimeMillis() -
+                pendingBossWatchSetAtMs >= 1_800_000L
+        ) {
+            pendingBossWatchQc = null
+            logCourierEvent("WATCH_PENDING_EXPIRED")
+            return
+        }
+        if (courierRunning || bossInstructionInFlight ||
+            bossReplyWatchActive || !isAppForeground
+        ) {
+            return
+        }
+        val boss = accounts.firstOrNull { it.isBoss } ?: return
+        startBossReplyWatch(
+            boss = boss,
+            qcPhase = pendingQc,
+            initialPercent = if (pendingQc) 95 else 30,
+            initialMessage = "Melanjutkan pemantauan " +
+                "balasan Gemini dari beranda.",
+            resumeEvidence = true
+        )
+    }
+
+    private fun startBossReplyWatch(
+        boss: MuseAccount,
+        qcPhase: Boolean,
+        initialPercent: Int,
+        initialMessage: String,
+        resumeEvidence: Boolean = false
+    ) {
+        bossReplyWatchJob?.cancel()
+        val generation = ++bossReplyWatchGeneration
+        pendingBossWatchQc = null
+        bossReplyWatchQc = qcPhase
+        bossReplyWatchActive = true
+        homeRestJob?.cancel()
+        updateDrivenAccountIds(setOf(boss.id))
+        setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
+        // On resume, queue/verdict that landed before the
+        // interruption is evidence, not baseline.
+        val baselinePending = if (resumeEvidence &&
+            bossPendingTasks.isNotEmpty()
+        ) {
+            0
+        } else {
+            bossPendingTasks.size
+        }
+        val baselineVerdictAt = if (resumeEvidence &&
+            lastBossQcVerdict != null
+        ) {
+            0L
+        } else {
+            lastBossQcVerdictAtMs
+        }
+        logCourierEvent(
+            "WATCH_START qc=$qcPhase pending=$baselinePending"
+        )
+        updateCourierUiState(
+            stage = CourierStage.WAITING_BOSS_REPLY,
+            message = initialMessage,
+            activeAccount = boss,
+            progressPercentOverride = initialPercent
+        )
+        bossReplyWatchJob = lifecycleScope.launch {
+            val watchStartMs = SystemClock.elapsedRealtime()
+            var notGeneratingPolls = 0
+            var announcedWriting = false
+            var finished = false
+            // Reply-text stability: the Gemini stop-button
+            // selector is UNVERIFIED-LIVE, so not-generating
+            // alone never settles the watch. The reply must
+            // CHANGE from baseline and then stay identical
+            // across polls (hash only; content never logged).
+            var baselineReplyHash: String? = null
+            var lastReplyHash: String? = null
+            var stableReplyPolls = 0
+            var replyChanged = false
+            var unknownPolls = 0
+            var awayPausedMs = 0L
+            fun replySettled(
+                verdictFresh: Boolean = false,
+                newPending: Int = 0
+            ): Boolean = CourierLogic.bossWatchSettled(
+                replyChanged = replyChanged,
+                verdictFresh = verdictFresh,
+                newPending = newPending,
+                stableReplyPolls = stableReplyPolls,
+                // Page died after evidence landed: 15 unknown
+                // polls + stable text also settles, instead of
+                // a false 10-minute FAILED.
+                notGeneratingPolls = if (unknownPolls >= 15) {
+                    maxOf(notGeneratingPolls, 2)
+                } else {
+                    notGeneratingPolls
+                }
+            )
+            try {
+                while (SystemClock.elapsedRealtime() -
+                    watchStartMs - awayPausedMs < 600_000L
+                ) {
+                    if (!isAppForeground) break
+                    // Ambri opened a worker profile: Boss page
+                    // is paused, so pause the watch deadline
+                    // too instead of timing out on him.
+                    if (activeAccountId != null &&
+                        activeAccountId != boss.id
+                    ) {
+                        if (awayPausedMs >= 1_800_000L) {
+                            pendingBossWatchQc = qcPhase
+                            logCourierEvent("WATCH_AWAY_CAP")
+                            break
+                        }
+                        delay(2_000L)
+                        awayPausedMs += 2_000L
+                        continue
+                    }
+                    if (generation != bossReplyWatchGeneration) {
+                        break
+                    }
+                    val reply = readReplyOrNullSuspend(
+                        boss.id, isBoss = true, timeoutMs = 2_000L
+                    )
+                    if (reply != null) {
+                        val hash = BossCourier.replyFingerprint(
+                            reply.length.toString() + ":" +
+                                reply.takeLast(2_000)
+                        )
+                        if (baselineReplyHash == null) {
+                            baselineReplyHash = hash
+                            lastReplyHash = hash
+                        } else if (hash == lastReplyHash) {
+                            stableReplyPolls++
+                        } else {
+                            lastReplyHash = hash
+                            stableReplyPolls = 0
+                            if (hash != baselineReplyHash) {
+                                replyChanged = true
+                            }
+                        }
+                    }
+                    val newPending = bossPendingTasks.size -
+                        baselinePending
+                    val verdictFresh = qcPhase &&
+                        lastBossQcVerdictAtMs > baselineVerdictAt
+                    // QC phase: verdict outranks queue, progress
+                    // stays 95 (revision queue) or 100 (LOLOS).
+                    if (verdictFresh &&
+                        replySettled(verdictFresh, newPending)
+                    ) {
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.DONE
+                        )
+                        when (lastBossQcVerdict) {
+                            "LOLOS" -> updateCourierUiState(
+                                stage = CourierStage.COMPLETED,
+                                message = "Gemini QC: LOLOS. " +
+                                    "Link MP4 ada di balasan " +
+                                    "Gemini dan panel hasil." +
+                                    if (newPending > 0) {
+                                        " Ada $newPending tugas " +
+                                            "lanjutan di antrean."
+                                    } else {
+                                        ""
+                                    },
+                                activeAccount = boss,
+                                running = false,
+                                progressPercentOverride = 100
+                            )
+                            else -> updateCourierUiState(
+                                stage = if (newPending > 0) {
+                                    CourierStage.QUEUE_READY
+                                } else {
+                                    CourierStage.BOSS_REPLY_DONE
+                                },
+                                message = if (newPending > 0) {
+                                    "Gemini QC: REVISI — " +
+                                        "$newPending tugas revisi " +
+                                        "sudah antre di beranda, " +
+                                        "tap Jalankan tugas Bos."
+                                } else {
+                                    "Gemini QC: REVISI, tapi " +
+                                        "belum ada tugas revisi " +
+                                        "baru yang terdeteksi. " +
+                                        "Cek chat Gemini."
+                                },
+                                activeAccount = boss,
+                                running = false,
+                                progressPercentOverride = 95,
+                                progressLabelOverride =
+                                    "QC Gemini: REVISI"
+                            )
+                        }
+                        finished = true
+                        break
+                    }
+                    if (newPending > 0 && !qcPhase &&
+                        replySettled(false, newPending)
+                    ) {
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.DONE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.QUEUE_READY,
+                            message = "Antrean siap: " +
+                                "${bossPendingTasks.size} tugas " +
+                                "dari Gemini sudah masuk di " +
+                                "beranda — tap Jalankan tugas Bos.",
+                            activeAccount = boss,
+                            running = false,
+                            progressPercentOverride = 40
+                        )
+                        finished = true
+                        break
+                    }
+                    if (newPending > 0 && qcPhase &&
+                        !verdictFresh &&
+                        replySettled(false, newPending)
+                    ) {
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.DONE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.QUEUE_READY,
+                            message = "Gemini memberi " +
+                                "$newPending tugas baru " +
+                                "(verdict QC tidak terdeteksi) — " +
+                                "sudah antre di beranda.",
+                            activeAccount = boss,
+                            running = false,
+                            progressPercentOverride = 95,
+                            progressLabelOverride = "QC Gemini"
+                        )
+                        finished = true
+                        break
+                    }
+                    val generating = isGeneratingStateSuspend(
+                        boss.id, isBoss = true, timeoutMs = 2_000L
+                    )
+                    if (generating == true) {
+                        notGeneratingPolls = 0
+                        unknownPolls = 0
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.WORKING
+                        )
+                        if (!announcedWriting) {
+                            announcedWriting = true
+                            updateCourierUiState(
+                                stage = CourierStage
+                                    .WAITING_BOSS_REPLY,
+                                message = if (qcPhase) {
+                                    "Gemini sedang QC hasil " +
+                                        "pekerja — pantau dari " +
+                                        "beranda."
+                                } else {
+                                    "Gemini sedang menulis " +
+                                        "tugas — antrean akan " +
+                                        "muncul otomatis di beranda."
+                                },
+                                activeAccount = boss,
+                                progressPercentOverride =
+                                    if (qcPhase) 95 else 30
+                            )
+                        }
+                    } else if (generating == false) {
+                        notGeneratingPolls++
+                        unknownPolls = 0
+                    } else {
+                        unknownPolls++
+                    }
+                    if (unknownPolls >= 15 && !replyChanged &&
+                        bossPendingTasks.size <= baselinePending &&
+                        !verdictFresh
+                    ) {
+                        logCourierEvent("WATCH_UNKNOWN_STATE")
+                        lastCourierStopReason =
+                            "WATCH_UNKNOWN_STATE"
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.IDLE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.BOSS_REPLY_DONE,
+                            message = "Status Gemini tidak " +
+                                "terbaca (halaman login / WebView " +
+                                "tidak menjawab) — pemantauan " +
+                                "dihentikan. Buka profil Bos " +
+                                "untuk cek.",
+                            activeAccount = boss,
+                            running = false,
+                            progressPercentOverride =
+                                if (qcPhase) 95 else 30,
+                            progressLabelOverride =
+                                "Status Gemini tidak terbaca"
+                        )
+                        finished = true
+                        break
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() -
+                        watchStartMs - awayPausedMs
+                    val settledNoQueue =
+                        replySettled(verdictFresh, newPending) ||
+                        // No reply change at all for 90s with
+                        // generating clearly false: nothing is
+                        // coming; end honestly instead of
+                        // heating the phone for 10 minutes.
+                        (!replyChanged &&
+                            notGeneratingPolls >= 5 &&
+                            elapsed >= 90_000L)
+                    if (settledNoQueue &&
+                        bossPendingTasks.size <= baselinePending &&
+                        !verdictFresh
+                    ) {
+                        setWorkStatus(
+                            boss.id, ProfileWorkStatus.DONE
+                        )
+                        updateCourierUiState(
+                            stage = CourierStage.BOSS_REPLY_DONE,
+                            message = if (qcPhase) {
+                                "Balasan QC Gemini selesai, " +
+                                    "tapi verdict LOLOS/REVISI " +
+                                    "tidak terdeteksi otomatis. " +
+                                    "Cek chat Gemini."
+                            } else if (!replyChanged) {
+                                "Belum ada balasan Gemini yang " +
+                                    "terdeteksi. Cek chat Gemini " +
+                                    "— jangan kirim ulang sebelum " +
+                                    "memastikan."
+                            } else {
+                                "Balasan Gemini selesai, tapi " +
+                                    "belum ada TUGAS yang " +
+                                    "terdeteksi. Cek chat Gemini " +
+                                    "/ format TUGAS-nya."
+                            },
+                            activeAccount = boss,
+                            running = false,
+                            progressPercentOverride =
+                                if (qcPhase) 95 else 30,
+                            progressLabelOverride = if (qcPhase) {
+                                "QC Gemini"
+                            } else {
+                                "Balasan selesai, belum ada TUGAS"
+                            }
+                        )
+                        finished = true
+                        break
+                    }
+                    delay(2_000L)
+                }
+                if (!finished && isAppForeground &&
+                    currentCoroutineContext().isActive &&
+                    generation == bossReplyWatchGeneration
+                ) {
+                    logCourierEvent("WATCH_TIMEOUT")
+                    setWorkStatus(boss.id, ProfileWorkStatus.IDLE)
+                    updateCourierUiState(
+                        stage = CourierStage.FAILED,
+                        message = "Menunggu balasan Gemini " +
+                            "melewati 10 menit — pemantauan " +
+                            "dihentikan supaya HP tidak panas. " +
+                            "Buka profil Bos untuk cek balasannya.",
+                        activeAccount = boss,
+                        running = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                logCourierEvent("WATCH_CANCELLED")
+                throw e
+            } finally {
+                // Generation token: a stale watch finally must
+                // never tear down a newer watch.
+                if (generation == bossReplyWatchGeneration) {
+                    bossReplyWatchActive = false
+                    bossReplyWatchQc = false
+                    if (!courierRunning &&
+                        !bossInstructionInFlight
+                    ) {
+                        updateDrivenAccountIds(emptySet())
+                        if (isAppForeground) {
+                            scheduleHomeWebViewRest()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // 1.3.6-bos — approval cards on the home panel + work status.
@@ -1251,6 +1818,11 @@ class MainActivity : ComponentActivity() {
             return null
         }
         val previous = approvalCards[account.id]
+        if (account.pendingApprovalsCount != 1) {
+            updateAccountField(account.id) {
+                it.copy(pendingApprovalsCount = 1)
+            }
+        }
         val card = ApprovalCardUiState(
             accountId = account.id,
             accountLabel = account.label,
@@ -1294,7 +1866,7 @@ class MainActivity : ComponentActivity() {
                 setWorkStatus(account.id, ProfileWorkStatus.IDLE)
             }
             if (status == ProfileWorkStatus.WORKING &&
-                !courierRunning && !bossInstructionInFlight &&
+                !courierRunning && !bossInstructionInFlight && !bossReplyWatchActive &&
                 !approvalCards.containsKey(account.id)
             ) {
                 setWorkStatus(
@@ -1318,7 +1890,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val drivenId = courierUiState?.activeAccountId
-        val courierActive = courierRunning || bossInstructionInFlight
+        val courierActive = courierRunning || bossInstructionInFlight || bossReplyWatchActive
         // One owner per profile: while the courier runs it polls
         // the driven profile itself; home poll covers the rest
         // round-robin (one warm profile per tick) so a card on
@@ -1338,7 +1910,8 @@ class MainActivity : ComponentActivity() {
         // likely); idle home with no urgent profile does not
         // wake WebViews at all. Urgent profiles also rotate
         // one per tick instead of monopolising the poll.
-        val discovery = courierActive ||
+        val discovery = courierRunning ||
+            bossInstructionInFlight ||
             accounts.any { finishedRecently(it.id) }
         // Every 4th tick is a discovery slot so a stale urgent
         // profile cannot starve card discovery elsewhere.
@@ -1495,7 +2068,7 @@ class MainActivity : ComponentActivity() {
 
     private fun viewApprovalProfile(accountId: String) {
         val target = accounts.firstOrNull { it.id == accountId } ?: return
-        if ((courierRunning || bossInstructionInFlight) &&
+        if ((courierRunning || bossInstructionInFlight || bossReplyWatchActive) &&
             courierUiState?.activeAccountId != accountId
         ) {
             Toast.makeText(
@@ -1612,6 +2185,19 @@ class MainActivity : ComponentActivity() {
             if (!currentCoroutineContext().isActive ||
                 courierCancelRequested || !isAppForeground
             ) {
+                if (lastCourierStopReason.isBlank()) {
+                    lastCourierStopReason =
+                        CourierLogic.courierStopReason(
+                            background = !isAppForeground,
+                            cancelRequested =
+                                courierCancelRequested,
+                            approvalBlocked = true,
+                            exceptionName = null
+                        )
+                }
+                logCourierEvent(
+                    "APPROVAL_WAIT_STOP $lastCourierStopReason"
+                )
                 return false
             }
             // QC1 Major 8: a card that only ever returns
@@ -1620,6 +2206,10 @@ class MainActivity : ComponentActivity() {
             if (SystemClock.elapsedRealtime() - waitStartMs >
                 maxWaitMs
             ) {
+                lastCourierStopReason = "APPROVAL_BLOCKED"
+                logCourierEvent(
+                    "APPROVAL_TIMEOUT ${account.label}"
+                )
                 approvalNotice =
                     "Menunggu izin ${account.label} terlalu lama — " +
                         "kurir dijeda, hasil tersimpan dan tidak " +
@@ -1627,6 +2217,10 @@ class MainActivity : ComponentActivity() {
                 return false
             }
             if ((approvalUnknownCounts[account.id] ?: 0) >= 10) {
+                lastCourierStopReason = "APPROVAL_BLOCKED"
+                logCourierEvent(
+                    "APPROVAL_UNKNOWN ${account.label}"
+                )
                 approvalNotice =
                     "Kartu izin ${account.label} tidak bisa " +
                         "diperiksa lagi — kurir dijeda, tugas " +
@@ -1647,8 +2241,30 @@ class MainActivity : ComponentActivity() {
 
     /** Cancel button on the monitor panel (courier or Boss prompt). */
     private fun cancelCourierOrPrompt() {
+        if (bossReplyWatchActive && !courierRunning &&
+            !bossInstructionInFlight
+        ) {
+            logCourierEvent("WATCH_CANCELLED_BY_USER")
+            pendingBossWatchQc = null
+            bossReplyWatchGeneration++
+            bossReplyWatchJob?.cancel()
+            bossReplyWatchActive = false
+            accounts.firstOrNull { it.isBoss }?.let { boss ->
+                setWorkStatus(boss.id, ProfileWorkStatus.IDLE)
+            }
+            updateCourierUiState(
+                stage = CourierStage.CANCELLED,
+                message = "Pemantauan balasan Gemini dibatalkan. " +
+                    "Antrean tetap bisa muncul saat profil Bos " +
+                    "dibuka.",
+                running = false
+            )
+            updateDrivenAccountIds(emptySet())
+            scheduleHomeWebViewRest()
+            return
+        }
         if (courierCancelRequested) return
-        if (!courierRunning && !bossInstructionInFlight) return
+        if (!courierRunning && !bossInstructionInFlight && !bossReplyWatchActive) return
         // Dialog may have stayed open into the summary stage,
         // where cancelling no longer applies.
         if (courierUiState?.canCancel == false) return
@@ -1670,7 +2286,7 @@ class MainActivity : ComponentActivity() {
     private fun returnToHome() {
         flushActiveSessionDuration()
         webViewManager.flushAllCookies()
-        if (courierRunning || bossInstructionInFlight) {
+        if (courierRunning || bossInstructionInFlight || bossReplyWatchActive) {
             // 1.3.4-bos: Ambri may monitor from home. Do NOT
             // pauseAllWebViews here — pauseTimers is global and
             // would freeze the driven worker/Boss mid-run. The
@@ -1766,6 +2382,15 @@ class MainActivity : ComponentActivity() {
                     )
                     if (replyKey != bossLastReplyKey) {
                         bossLastReplyKey = replyKey
+                        CourierLogic.parseQcVerdict(fullText)
+                            ?.let { verdict ->
+                                lastBossQcVerdict = verdict
+                                lastBossQcVerdictAtMs =
+                                    SystemClock.elapsedRealtime()
+                                logCourierEvent(
+                                    "QC_VERDICT $verdict"
+                                )
+                            }
                         // "Hapus antrean": a reply
                         // Ambri already cleared
                         // never queues again, even
@@ -1790,11 +2415,16 @@ class MainActivity : ComponentActivity() {
                             // too — two identical
                             // TUGAS lines in one reply
                             // used to both queue.
+                            val isRevisionReply =
+                                CourierLogic.parseQcVerdict(
+                                    fullText
+                                ) == "REVISI"
                             val fresh = parsed
                                 .distinctBy { BossCourier.taskKey(it) }
                                 .filter {
                                     BossCourier.taskKey(it) !in existingKeys &&
-                                        BossCourier.taskKey(it) !in completedKeys
+                                        (isRevisionReply ||
+                                            BossCourier.taskKey(it) !in completedKeys)
                                 }
                             if (fresh.isNotEmpty()) {
                                 bossPendingTasks = bossPendingTasks + fresh
@@ -2012,11 +2642,13 @@ class MainActivity : ComponentActivity() {
      */
     private fun sendBossPrompt(prompt: String, successMessage: String) {
         val boss = accounts.firstOrNull { it.isBoss } ?: return
-        if (courierRunning || bossInstructionInFlight) {
+        if (courierRunning || bossInstructionInFlight || bossReplyWatchActive) {
             bossBusyToast()
             return
         }
         bossInstructionInFlight = true
+        resetCourierLog()
+        logCourierEvent("BOSS_PROMPT_START")
         courierCancelRequested = false
         courierInterruptedByBackground = false
         courierUiState = null
@@ -2028,12 +2660,15 @@ class MainActivity : ComponentActivity() {
         rendererDeadAccountId = null
         rendererGoneThisRun.clear()
         updateDrivenAccountIds(setOf(boss.id))
+        setWorkStatus(boss.id, ProfileWorkStatus.WORKING)
         updateCourierUiState(
             stage = CourierStage.SENDING_BOSS_PROMPT,
             message = "Mengirim perintah ke Gemini — boleh pantau " +
                 "dari halaman utama.",
             tasks = emptyList(),
-            activeAccount = boss
+            activeAccount = boss,
+            progressLabelOverride =
+                "Mengirim perintah ke Gemini"
         )
         bossInstructionJob = lifecycleScope.launch {
             var promptDelivered = false
@@ -2219,39 +2854,76 @@ class MainActivity : ComponentActivity() {
                 // old order scheduled rest while the stage was
                 // still SENDING_BOSS_PROMPT, so a FAILED prompt
                 // never got the fast grace.
-                val finalStage = when {
-                    promptDelivered -> CourierStage.COMPLETED
-                    courierCancelRequested ||
-                        courierInterruptedByBackground ->
-                        CourierStage.CANCELLED
-                    else -> CourierStage.FAILED
+                if ((promptDelivered || promptAmbiguous) &&
+                    !courierRunning && !isAppForeground
+                ) {
+                    pendingBossWatchQc = false
+                    logCourierEvent("WATCH_PENDING_BACKGROUND")
                 }
-                updateCourierUiState(
-                    stage = finalStage,
-                    message = if (promptDelivered) {
-                        if (courierCancelRequested) {
-                            "Perintah sudah terkirim ke Gemini sebelum " +
-                                "pembatalan berlaku."
-                        } else {
-                            successMessage
-                        }
-                    } else {
-                        promptFailureMessage
-                            ?: "Pengiriman ke Gemini belum berhasil."
-                    },
-                    activeAccount = boss,
-                    running = false
-                )
-                if (!courierRunning) {
-                    updateDrivenAccountIds(emptySet())
-                    scheduleHomeWebViewRest(
-                        clearlyFailedOverride =
-                            CourierLogic.clearlyFailedForRest(
-                                finalStageIsFailed =
-                                    finalStage == CourierStage.FAILED,
-                                ambiguousSend = promptAmbiguous
-                            )
+                if ((promptDelivered || promptAmbiguous) &&
+                    !courierRunning && isAppForeground
+                ) {
+                    // 1.3.7: do not detach/pause Gemini now —
+                    // watch its reply on the home panel so the
+                    // TUGAS queue appears without opening the
+                    // Gemini profile, Bos status Sedang bekerja.
+                    logCourierEvent(
+                        "BOSS_PROMPT_DELIVERED " +
+                            "ambiguous=$promptAmbiguous"
                     )
+                    startBossReplyWatch(
+                        boss = boss,
+                        qcPhase = false,
+                        initialPercent = 10,
+                        initialMessage = if (promptAmbiguous) {
+                            "Pengiriman ke Gemini tidak pasti — " +
+                                "memantau balasannya dari beranda. " +
+                                "Jangan kirim ulang dulu."
+                        } else {
+                            successMessage + " Menunggu balasan " +
+                                "Gemini — antrean muncul otomatis " +
+                                "di beranda."
+                        }
+                    )
+                } else {
+                    val finalStage = when {
+                        // Delivered but backgrounded: watch
+                        // resumes on return; never 100% yet.
+                        promptDelivered ->
+                            CourierStage.WAITING_BOSS_REPLY
+                        courierCancelRequested ||
+                            courierInterruptedByBackground ->
+                            CourierStage.CANCELLED
+                        else -> CourierStage.FAILED
+                    }
+                    updateCourierUiState(
+                        stage = finalStage,
+                        message = if (promptDelivered) {
+                            if (courierCancelRequested) {
+                                "Perintah sudah terkirim ke Gemini " +
+                                    "sebelum pembatalan berlaku."
+                            } else {
+                                successMessage
+                            }
+                        } else {
+                            promptFailureMessage
+                                ?: "Pengiriman ke Gemini belum berhasil."
+                        },
+                        activeAccount = boss,
+                        running = false
+                    )
+                    if (!courierRunning) {
+                        updateDrivenAccountIds(emptySet())
+                        scheduleHomeWebViewRest(
+                            clearlyFailedOverride =
+                                CourierLogic.clearlyFailedForRest(
+                                    finalStageIsFailed =
+                                        finalStage ==
+                                            CourierStage.FAILED,
+                                    ambiguousSend = promptAmbiguous
+                                )
+                        )
+                    }
                 }
             }
         }
@@ -2304,6 +2976,11 @@ class MainActivity : ComponentActivity() {
                 .edit()
                 .putString(KEY_STASHED_SUMMARY, stashJson.toString())
                 .putString(KEY_COMPLETED_TASKS, completedJson.toString())
+                .putString(
+                    KEY_COMPLETED_SOURCES,
+                    completedSourceFingerprints
+                        .joinToString("\n")
+                )
                 .commit()
         }
     }
@@ -2327,6 +3004,11 @@ class MainActivity : ComponentActivity() {
                     )
                 }.filter { it.task.taskText.isNotBlank() }
             }
+            completedSourceFingerprints = prefs
+                .getString(KEY_COMPLETED_SOURCES, null)
+                ?.split("\n")
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
             prefs.getString(KEY_COMPLETED_TASKS, null)?.let { raw ->
                 val array = JSONArray(raw)
                 bossCompletedTasks = List(array.length()) { i ->
@@ -2347,7 +3029,7 @@ class MainActivity : ComponentActivity() {
      * tasks and "Jalankan ulang semua" are left untouched.
      */
     private fun clearBossPendingTasks() {
-        if (courierRunning || bossInstructionInFlight) {
+        if (courierRunning || bossInstructionInFlight || bossReplyWatchActive) {
             bossBusyToast()
             return
         }
@@ -2372,9 +3054,78 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    /**
+     * 1.3.7-bos — clear stale completed tasks WITHOUT rerunning
+     * them. The last Boss reply fingerprint is dismissed too, so
+     * the observer cannot immediately re-queue the same reply.
+     */
+    private fun clearBossCompletedTasks() {
+        if (courierRunning || bossInstructionInFlight ||
+            bossReplyWatchActive
+        ) {
+            bossBusyToast()
+            return
+        }
+        val clearedCount = bossCompletedTasks.size
+        if (clearedCount == 0) return
+        // Never dismiss pending-queue sources here: pending
+        // is memory-only, so dismissing its source would
+        // silently delete the queue after a restart.
+        val toDismiss = (completedSourceFingerprints -
+            bossPendingReplyFingerprints) +
+            if (bossPendingTasks.isEmpty()) {
+                listOf(bossLastReplyKey).filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
+        dismissedBossReplyFingerprints =
+            BossCourier.mergeDismissedFingerprints(
+                existing = dismissedBossReplyFingerprints,
+                newlyDismissed = toDismiss
+            )
+        val saved = saveDismissedBossReplyFingerprints()
+        bossCompletedTasks = emptyList()
+        completedSourceFingerprints = emptyList()
+        persistCourierMemory()
+        logCourierEvent("CLEARED_COMPLETED n=$clearedCount")
+        Toast.makeText(
+            this,
+            if (saved) {
+                "Hasil lama dihapus ($clearedCount tugas) — " +
+                    "tidak dijalankan ulang."
+            } else {
+                "Hasil lama dihapus, tapi penyimpanan gagal — " +
+                    "tugas lama bisa masuk antrean lagi setelah " +
+                    "aplikasi dibuka ulang."
+            },
+            if (saved) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /** 1.3.7-bos — drop a stale stashed summary unsent. */
+    private fun clearStashedSummary() {
+        if (courierRunning || bossInstructionInFlight ||
+            bossReplyWatchActive
+        ) {
+            bossBusyToast()
+            return
+        }
+        val clearedCount = stashedSummaryResults.size
+        if (clearedCount == 0) return
+        stashedSummaryResults = emptyList()
+        persistCourierMemory()
+        logCourierEvent("CLEARED_STASHED_SUMMARY n=$clearedCount")
+        Toast.makeText(
+            this,
+            "Ringkasan tersimpan dihapus ($clearedCount hasil) — " +
+                "tidak dikirim ke Gemini.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     private fun startBossCourierRun(rerunCompleted: Boolean) {
         val boss = accounts.firstOrNull { it.isBoss } ?: return
-        if (courierRunning || bossInstructionInFlight) {
+        if (courierRunning || bossInstructionInFlight || bossReplyWatchActive) {
             bossBusyToast()
             return
         }
@@ -2389,7 +3140,8 @@ class MainActivity : ComponentActivity() {
         }
         val allowedWorkerLabels = workers.take(2).map { it.label }
         val tasksToRun: List<CourierTask> = if (rerunCompleted) {
-            bossPendingTasks + bossCompletedTasks
+            (bossPendingTasks + bossCompletedTasks)
+                .distinctBy { BossCourier.taskKey(it) }
         } else {
             bossPendingTasks
         }
@@ -2402,6 +3154,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         courierRunning = true
+        resetCourierLog()
+        logCourierEvent(
+            "COURIER_START rerun=$rerunCompleted " +
+                "tasks=${tasksToRun.size} " +
+                "stash=${stashedSummaryResults.size}"
+        )
         courierCancelRequested = false
         courierInterruptedByBackground = false
         courierUiState = null
@@ -2413,11 +3171,9 @@ class MainActivity : ComponentActivity() {
         webViewManager.evictProtectedAccountIds =
             setOf(boss.id) + workers.take(2).map { it.id }
         updateDrivenAccountIds(setOf(boss.id))
-        if (rerunCompleted) {
-            // Explicit re-run supersedes any stashed summary.
-            stashedSummaryResults = emptyList()
-            persistCourierMemory()
-        }
+        // 1.3.7: a rerun supersedes the stashed summary only
+        // AFTER preflight passes; dropping it here lost the
+        // stash permanently when preflight failed/backgrounded.
         updateCourierUiState(
             stage = CourierStage.PREPARING,
             message = if (tasksToRun.isEmpty()) {
@@ -2430,7 +3186,9 @@ class MainActivity : ComponentActivity() {
             tasks = tasksToRun.map { task ->
                 CourierTaskUiState(workerLabel = task.targetLabel)
             },
-            activeAccount = boss
+            activeAccount = boss,
+            progressPercentOverride =
+                if (tasksToRun.isEmpty()) 95 else 40
         )
         stashedSummaryResults.forEach { stashed ->
             val sourceId = accounts.firstOrNull {
@@ -2570,6 +3328,12 @@ class MainActivity : ComponentActivity() {
                 scheduleHomeWebViewRest()
                 throw e
             } catch (e: Exception) {
+                lastCourierExceptionName = e.javaClass.simpleName
+                lastCourierStopReason =
+                    "EXCEPTION:$lastCourierExceptionName"
+                logCourierEvent(
+                    "PREFLIGHT_EXCEPTION $lastCourierExceptionName"
+                )
                 courierUiState?.tasks?.indices?.forEach { index ->
                     updateCourierTaskUi(
                         index,
@@ -2592,6 +3356,13 @@ class MainActivity : ComponentActivity() {
                     Toast.LENGTH_LONG
                 ).show()
                 return@launch
+            }
+            if (rerunCompleted &&
+                stashedSummaryResults.isNotEmpty()
+            ) {
+                stashedSummaryResults = emptyList()
+                persistCourierMemory()
+                logCourierEvent("RERUN_STASH_SUPERSEDED")
             }
             val results = mutableListOf<CourierResult>()
             var interrupted = false
@@ -2665,6 +3436,13 @@ class MainActivity : ComponentActivity() {
                         )
                     ) {
                         interrupted = true
+                        if (lastCourierStopReason.isBlank()) {
+                            lastCourierStopReason =
+                                "APPROVAL_BLOCKED"
+                        }
+                        logCourierEvent(
+                            "STOP_APPROVAL ${worker.label}"
+                        )
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.CANCELLED,
@@ -2701,6 +3479,11 @@ class MainActivity : ComponentActivity() {
                             "Bos — Gemini"
                         }
                         interrupted = true
+                        lastCourierStopReason =
+                            "WEBVIEW_EVICTED:$evicted"
+                        logCourierEvent(
+                            "STOP_EVICTED $evicted"
+                        )
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.FAILED,
@@ -2726,6 +3509,13 @@ class MainActivity : ComponentActivity() {
                         )
                     ) {
                         interrupted = true
+                        if (lastCourierStopReason.isBlank()) {
+                            lastCourierStopReason =
+                                "APPROVAL_BLOCKED"
+                        }
+                        logCourierEvent(
+                            "STOP_APPROVAL ${worker.label}"
+                        )
                         updateCourierTaskUi(
                             taskIndex,
                             CourierTaskStatus.CANCELLED,
@@ -2803,6 +3593,9 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                    logCourierEvent(
+                        "SEND_RESULT ${worker.label} $sendResult"
+                    )
                     if (sendResult == "TYPED_NOT_SENT_KEPT") {
                         // Proven unsent, text still in composer:
                         // task stays queued for resume next run,
@@ -2813,6 +3606,11 @@ class MainActivity : ComponentActivity() {
                             detail = "Belum terkirim — tetap antre"
                         )
                         interrupted = true
+                        lastCourierStopReason =
+                            "TYPED_NOT_SENT_KEPT:${worker.label}"
+                        logCourierEvent(
+                            "STOP_TYPED_NOT_SENT ${worker.label}"
+                        )
                         break
                     }
                     if (!isSendSuccess(sendResult)) {
@@ -2838,6 +3636,13 @@ class MainActivity : ComponentActivity() {
                                 delivered = true
                             )
                             interrupted = true
+                            lastCourierStopReason =
+                                "AMBIGUOUS_SEND:$sendResult:" +
+                                    worker.label
+                            logCourierEvent(
+                                "STOP_AMBIGUOUS $sendResult " +
+                                    worker.label
+                            )
                             break
                         }
                         updateCourierTaskUi(
@@ -2929,6 +3734,11 @@ class MainActivity : ComponentActivity() {
                         webViewManager.rendererEpoch(worker.id)
                     lastWaitApprovalCapExceeded = false
                     val reply = waitForWorkerReply(worker, baselineReply, taskIndex)
+                    logCourierEvent(
+                        "WORKER_REPLY ${worker.label} " +
+                            "blank=${reply.isBlank()} " +
+                            "chars=${reply.length}"
+                    )
                     if (reply.isNotBlank()) {
                         setWorkStatus(
                             worker.id, ProfileWorkStatus.DONE
@@ -3003,8 +3813,14 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: CancellationException) {
                 interrupted = true
+                logCourierEvent("COURIER_CANCELLED_EXCEPTION")
             } catch (e: Exception) {
                 interrupted = true
+                lastCourierExceptionName =
+                    e.javaClass.simpleName
+                logCourierEvent(
+                    "COURIER_EXCEPTION $lastCourierExceptionName"
+                )
             } finally {
                 // Cleanup must always run, even on cancellation.
                 withContext(NonCancellable) {
@@ -3203,6 +4019,12 @@ class MainActivity : ComponentActivity() {
                         }
                     } catch (e: Exception) {
                         summarySent = false
+                        lastCourierExceptionName =
+                            e.javaClass.simpleName
+                        logCourierEvent(
+                            "SUMMARY_EXCEPTION " +
+                                "$lastCourierExceptionName"
+                        )
                     } finally {
                         if (summarySent) {
                             // QC round 2 N4: only DELIVERED tasks are
@@ -3223,6 +4045,18 @@ class MainActivity : ComponentActivity() {
                                 BossCourier.taskKey(it) !in deliveredKeys &&
                                     BossCourier.taskKey(it) !in deterministicKeys
                             }
+                            completedSourceFingerprints =
+                                BossCourier
+                                    .mergeDismissedFingerprints(
+                                        existing =
+                                            completedSourceFingerprints,
+                                        newlyDismissed =
+                                            bossPendingReplyFingerprints +
+                                                listOf(bossLastReplyKey)
+                                                    .filter {
+                                                        it.isNotBlank()
+                                                    }
+                                    )
                             if (bossPendingTasks.isEmpty()) {
                                 bossPendingReplyFingerprints.clear()
                             }
@@ -3263,11 +4097,14 @@ class MainActivity : ComponentActivity() {
                                     Toast.LENGTH_LONG
                                 ).show()
                             } else {
+                                // 1.3.7: 100% is LOLOS only;
+                                // summary sent = QC phase 95%.
                                 updateCourierUiState(
-                                    stage = CourierStage.COMPLETED,
+                                    stage = CourierStage
+                                        .WAITING_BOSS_REPLY,
                                     message = "$deliveredCount/${summaryResults.size} " +
                                         "tugas terkirim dan ringkasan sudah " +
-                                        "dikirim ke Gemini." +
+                                        "dikirim ke Gemini, menunggu QC." +
                                         if (summaryAmbiguous) {
                                             " Ringkasan mungkin sudah " +
                                                 "terkirim — cek chat Gemini " +
@@ -3279,15 +4116,14 @@ class MainActivity : ComponentActivity() {
                                     running = false
                                 )
                                 setWorkStatus(
-                                    boss.id, ProfileWorkStatus.DONE
+                                    boss.id, ProfileWorkStatus.WORKING
                                 )
                                 MuseNotificationHelper
                                     .showCourierFinished(
                                         this@MainActivity, boss.id,
                                         "$deliveredCount/" +
                                             "${summaryResults.size} tugas " +
-                                            "terkirim, ringkasan sudah " +
-                                            "di Gemini."
+                                            "terkirim, Gemini sedang QC."
                                     )
                                 Toast.makeText(
                                     this@MainActivity,
@@ -3358,6 +4194,28 @@ class MainActivity : ComponentActivity() {
                                     }.distinctBy { BossCourier.taskKey(it) }
                             }
                             if (interrupted) {
+                                if (lastCourierStopReason.isBlank()) {
+                                    lastCourierStopReason =
+                                        CourierLogic
+                                            .courierStopReason(
+                                                background =
+                                                    courierInterruptedByBackground,
+                                                cancelRequested =
+                                                    courierCancelRequested,
+                                                approvalBlocked = false,
+                                                exceptionName =
+                                                    lastCourierExceptionName
+                                            )
+                                }
+                                logCourierEvent(
+                                    "COURIER_STOP " +
+                                        lastCourierStopReason
+                                )
+                                val stopNote = " " + CourierLogic
+                                    .courierStopExplanation(
+                                        lastCourierStopReason
+                                    ) + " (kode: " +
+                                    lastCourierStopReason + ")"
                                 val cancelMessage = when {
                                     courierInterruptedByBackground ->
                                         "Aplikasi ke background — kurir dijeda. " +
@@ -3373,7 +4231,7 @@ class MainActivity : ComponentActivity() {
                                     else ->
                                         "Kurir dijeda — tugas yang belum " +
                                             "selesai tetap tersimpan."
-                                }
+                                } + stopNote
                                 updateCourierUiState(
                                     stage = CourierStage.CANCELLED,
                                     message = cancelMessage,
@@ -3440,7 +4298,39 @@ class MainActivity : ComponentActivity() {
                         }
                         persistCourierMemory()
                         courierRunning = false
-                        if (!bossInstructionInFlight) {
+                        logCourierEvent(
+                            "COURIER_END summarySent=$summarySent " +
+                                "interrupted=$interrupted"
+                        )
+                        if (summarySent &&
+                            !courierCancelRequested &&
+                            !isAppForeground
+                        ) {
+                            pendingBossWatchQc = true
+                            logCourierEvent(
+                                "WATCH_PENDING_BACKGROUND qc=true"
+                            )
+                        }
+                        if (summarySent &&
+                            !courierCancelRequested &&
+                            isAppForeground &&
+                            !bossInstructionInFlight
+                        ) {
+                            // 1.3.7: watch Gemini QC reply
+                            // (REVISI queues a revision task,
+                            // LOLOS completes at 100%).
+                            startBossReplyWatch(
+                                boss = boss,
+                                qcPhase = true,
+                                initialPercent = 95,
+                                initialMessage =
+                                    "Ringkasan terkirim — Gemini " +
+                                        "sedang QC. Verdict " +
+                                        "LOLOS/REVISI dan antrean " +
+                                        "revisi muncul otomatis " +
+                                        "di beranda."
+                            )
+                        } else if (!bossInstructionInFlight) {
                             updateDrivenAccountIds(emptySet())
                             scheduleHomeWebViewRest()
                         }
@@ -4382,7 +5272,7 @@ class MainActivity : ComponentActivity() {
             ) == true
         ) {
             if (activeAccountId != null &&
-                !courierRunning && !bossInstructionInFlight
+                !courierRunning && !bossInstructionInFlight && !bossReplyWatchActive
             ) {
                 returnToHome()
             }

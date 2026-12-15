@@ -150,8 +150,8 @@ private fun MonitorMetaStrip(
                 modifier = Modifier.weight(1f)
             )
             HeaderMetaPill(
-                label = "Cookie",
-                value = "${telemetry.cookieProfileCount}/$accountsCount Login",
+                label = "Cookie pekerja",
+                value = "${telemetry.cookieProfileCount}/$accountsCount tersimpan",
                 valueBg = MuseColors.LavenderSoft,
                 valueColor = MuseColors.LavenderDeep,
                 modifier = Modifier.weight(1f)
@@ -896,6 +896,14 @@ private fun AccountOpsSummaryCard(
     val expiredCount = remember(accounts) { accounts.count { it.sessionExpired } }
     val totalUnread = remember(accounts) { accounts.sumOf { it.unreadCount } }
     val totalApprovals = remember(accounts) { accounts.sumOf { it.pendingApprovalsCount } }
+    // 1.3.7-bos telemetry honesty: vmState is only populated by
+    // the session observer; blank on every worker means "not
+    // detected yet", NOT "0 live" (live bug: VM Live 0/2 while
+    // both sessions were active).
+    val vmDetectedCount = remember(accounts) {
+        accounts.count { !it.vmState.isNullOrBlank() }
+    }
+    val vmDetected = vmDetectedCount > 0
     val accountsWithTasks = remember(accounts) { accounts.filter { it.scheduledTasks.isNotEmpty() } }
 
     BentoCard(
@@ -946,20 +954,25 @@ private fun AccountOpsSummaryCard(
             ) {
                 HeaderMetaPill(
                     label = "VM Live",
-                    value = "$liveCount/${accounts.size}",
+                    value = when {
+                        !vmDetected -> "Belum terdeteksi"
+                        vmDetectedCount < accounts.size ->
+                            "$liveCount/$vmDetectedCount terdeteksi"
+                        else -> "$liveCount/${accounts.size}"
+                    },
                     valueBg = MuseColors.TealBg,
                     valueColor = MuseColors.TealInk,
                     modifier = Modifier.weight(1f)
                 )
                 HeaderMetaPill(
-                    label = "Unread",
+                    label = "Unread terdeteksi",
                     value = "$totalUnread",
                     valueBg = if (totalUnread > 0) MuseColors.PinkSoft else MuseColors.SurfaceSand,
                     valueColor = if (totalUnread > 0) MuseColors.PinkDeep else MuseColors.Ink,
                     modifier = Modifier.weight(1f)
                 )
                 HeaderMetaPill(
-                    label = "Approval",
+                    label = "Approval terdeteksi",
                     value = "$totalApprovals",
                     valueBg = if (totalApprovals > 0) MuseColors.YellowBg else MuseColors.SurfaceSand,
                     valueColor = if (totalApprovals > 0) MuseColors.YellowInk else MuseColors.Ink,

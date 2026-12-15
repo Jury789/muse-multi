@@ -91,6 +91,7 @@ fun AccountSwitcherScreen(
     bossStashedSummaryCount: Int = 0,
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
+    bossWatchActive: Boolean = false,
     courierUiState: CourierUiState? = null,
     approvalCards: List<ApprovalCardUiState> = emptyList(),
     approvalNotice: String? = null,
@@ -120,6 +121,8 @@ fun AccountSwitcherScreen(
     onRunBossCourier: () -> Unit = {},
     onRunBossCourierRerun: () -> Unit = {},
     onClearBossPendingTasks: () -> Unit = {},
+    onClearBossCompletedTasks: () -> Unit = {},
+    onClearStashedSummary: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
     onSendMotionGraphicTemplate: (String, Int, String) -> Unit = { _, _, _ -> },
     onAddAccountClick: () -> Unit,
@@ -150,6 +153,7 @@ fun AccountSwitcherScreen(
                         bossStashedSummaryCount = bossStashedSummaryCount,
                         courierRunning = courierRunning,
                         bossPromptInFlight = bossPromptInFlight,
+                        bossWatchActive = bossWatchActive,
                         courierUiState = courierUiState,
                         approvalCards = approvalCards,
                         approvalNotice = approvalNotice,
@@ -176,6 +180,8 @@ fun AccountSwitcherScreen(
                         onRunBossCourier = onRunBossCourier,
                         onRunBossCourierRerun = onRunBossCourierRerun,
                         onClearBossPendingTasks = onClearBossPendingTasks,
+                        onClearBossCompletedTasks = onClearBossCompletedTasks,
+                        onClearStashedSummary = onClearStashedSummary,
                         onSendBossInstruction = onSendBossInstruction,
                         onSendMotionGraphicTemplate = onSendMotionGraphicTemplate,
                         onAddAccountClick = onAddAccountClick,
@@ -324,6 +330,7 @@ private fun AccountsPage(
     bossStashedSummaryCount: Int = 0,
     courierRunning: Boolean = false,
     bossPromptInFlight: Boolean = false,
+    bossWatchActive: Boolean = false,
     courierUiState: CourierUiState? = null,
     approvalCards: List<ApprovalCardUiState> = emptyList(),
     approvalNotice: String? = null,
@@ -350,6 +357,8 @@ private fun AccountsPage(
     onRunBossCourier: () -> Unit = {},
     onRunBossCourierRerun: () -> Unit = {},
     onClearBossPendingTasks: () -> Unit = {},
+    onClearBossCompletedTasks: () -> Unit = {},
+    onClearStashedSummary: () -> Unit = {},
     onSendBossInstruction: () -> Unit = {},
     onSendMotionGraphicTemplate: (String, Int, String) -> Unit = { _, _, _ -> },
     onAddAccountClick: () -> Unit,
@@ -365,6 +374,10 @@ private fun AccountsPage(
     val maxOpens = remember(workers) { workers.maxOfOrNull { it.openCount }?.coerceAtLeast(1) ?: 1 }
 
     var showClearBossQueueDialog by remember { mutableStateOf(false) }
+    var showRerunDialog by remember { mutableStateOf(false) }
+    var showSendSummaryDialog by remember { mutableStateOf(false) }
+    var showClearCompletedDialog by remember { mutableStateOf(false) }
+    var showClearStashDialog by remember { mutableStateOf(false) }
     var showMotionTemplateDialog by remember { mutableStateOf(false) }
 
     val filteredAccounts = remember(workers, selectedFilter) {
@@ -484,11 +497,18 @@ private fun AccountsPage(
                             // while a Boss prompt is in flight too,
                             // same as the workspace nav lock — not
                             // only while the courier runs.
-                            if (!courierRunning && !bossPromptInFlight &&
+                            if (!courierRunning && !bossPromptInFlight && !bossWatchActive &&
                                 (bossPendingTaskCount > 0 ||
                                     bossStashedSummaryCount > 0)
                             ) {
-                                onRunBossCourier()
+                                // 1.3.7: sending a stashed summary
+                                // is confirmed first — it is a
+                                // leftover, not fresh work.
+                                if (bossStashedSummaryCount > 0) {
+                                    showSendSummaryDialog = true
+                                } else {
+                                    onRunBossCourier()
+                                }
                             }
                         },
                         // QC3 minor 2: real disabled state for
@@ -497,11 +517,11 @@ private fun AccountsPage(
                         // or the courier runs, and when there is
                         // nothing to run.
                         enabled = !courierRunning &&
-                            !bossPromptInFlight &&
+                            !bossPromptInFlight && !bossWatchActive &&
                             (bossPendingTaskCount > 0 ||
                                 bossStashedSummaryCount > 0),
                         shape = RoundedCornerShape(16.dp),
-                        color = if ((bossPendingTaskCount > 0 || bossStashedSummaryCount > 0) && !courierRunning && !bossPromptInFlight) MuseColors.Yellow else MuseColors.SurfaceWhite,
+                        color = if ((bossPendingTaskCount > 0 || bossStashedSummaryCount > 0) && !courierRunning && !bossPromptInFlight && !bossWatchActive) MuseColors.Yellow else MuseColors.SurfaceWhite,
                         border = BorderStroke(1.dp, MuseColors.BorderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -515,6 +535,7 @@ private fun AccountsPage(
                             Text(
                                 text = when {
                                     courierRunning -> "Kurir Bos sedang berjalan…"
+                                    bossWatchActive -> "Menunggu balasan Gemini…"
                                     bossPromptInFlight -> "Pengiriman ke Gemini sedang berjalan…"
                                     bossPendingTaskCount > 0 ->
                                         "▶ Jalankan tugas Bos ($bossPendingTaskCount)"
@@ -528,7 +549,7 @@ private fun AccountsPage(
                             )
                         }
                     }
-                    if (bossPendingTaskCount > 0 && !courierRunning && !bossPromptInFlight) {
+                    if (bossPendingTaskCount > 0 && !courierRunning && !bossPromptInFlight && !bossWatchActive) {
                         Surface(
                             onClick = { showClearBossQueueDialog = true },
                             shape = RoundedCornerShape(16.dp),
@@ -564,7 +585,7 @@ private fun AccountsPage(
                     ) {
                         Surface(
                             onClick = {
-                                if (!courierRunning && !bossPromptInFlight) {
+                                if (!courierRunning && !bossPromptInFlight && !bossWatchActive) {
                                     onSendBossInstruction()
                                 } else {
                                     onBossBusyAction()
@@ -586,8 +607,8 @@ private fun AccountsPage(
                         if (bossCompletedTaskCount > 0) {
                             Surface(
                                 onClick = {
-                                    if (!courierRunning && !bossPromptInFlight) {
-                                        onRunBossCourierRerun()
+                                    if (!courierRunning && !bossPromptInFlight && !bossWatchActive) {
+                                        showRerunDialog = true
                                     }
                                 },
                                 shape = RoundedCornerShape(16.dp),
@@ -605,9 +626,86 @@ private fun AccountsPage(
                             }
                         }
                     }
+                    if ((bossCompletedTaskCount > 0 ||
+                            bossStashedSummaryCount > 0) &&
+                        !courierRunning && !bossPromptInFlight &&
+                        !bossWatchActive
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (bossCompletedTaskCount > 0) {
+                                Surface(
+                                    onClick = {
+                                        showClearCompletedDialog =
+                                            true
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MuseColors.SurfaceWhite,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MuseColors.BorderSubtle
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "Bersihkan hasil lama " +
+                                            "($bossCompletedTaskCount)",
+                                        style = MaterialTheme
+                                            .typography.labelLarge
+                                            .copy(
+                                                fontWeight =
+                                                    FontWeight
+                                                        .ExtraBold
+                                            ),
+                                        color = MuseColors.DangerRed,
+                                        maxLines = 2,
+                                        modifier = Modifier.padding(
+                                            horizontal = 14.dp,
+                                            vertical = 12.dp
+                                        )
+                                    )
+                                }
+                            }
+                            if (bossStashedSummaryCount > 0) {
+                                Surface(
+                                    onClick = {
+                                        showClearStashDialog = true
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MuseColors.SurfaceWhite,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MuseColors.BorderSubtle
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "Bersihkan ringkasan " +
+                                            "($bossStashedSummaryCount)",
+                                        style = MaterialTheme
+                                            .typography.labelLarge
+                                            .copy(
+                                                fontWeight =
+                                                    FontWeight
+                                                        .ExtraBold
+                                            ),
+                                        color = MuseColors.DangerRed,
+                                        maxLines = 2,
+                                        modifier = Modifier.padding(
+                                            horizontal = 14.dp,
+                                            vertical = 12.dp
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Surface(
                         onClick = {
-                            if (!courierRunning && !bossPromptInFlight) {
+                            if (!courierRunning && !bossPromptInFlight && !bossWatchActive) {
                                 showMotionTemplateDialog = true
                             } else {
                                 onBossBusyAction()
@@ -663,6 +761,103 @@ private fun AccountsPage(
                                 onTemplateInputChanged(theme, duration, cta)
                                 showMotionTemplateDialog = false
                                 onSendMotionGraphicTemplate(theme, duration, cta)
+                            }
+                        )
+                    }
+                    if (showRerunDialog) {
+                        ConfirmActionDialog(
+                            title = "Jalankan ulang semua?",
+                            message = "$bossCompletedTaskCount tugas " +
+                                "yang SUDAH selesai akan dikirim " +
+                                "lagi ke pekerja" +
+                                if (bossPendingTaskCount > 0) {
+                                    ", ditambah $bossPendingTaskCount " +
+                                        "tugas antrean yang belum jalan"
+                                } else {
+                                    ""
+                                } + ". Ini mengulang kerja dan " +
+                                "memakai token/waktu lagi." +
+                                if (bossStashedSummaryCount > 0) {
+                                    " Ringkasan tersimpan " +
+                                        "($bossStashedSummaryCount) " +
+                                        "akan dibuang dan diganti " +
+                                        "hasil run ini."
+                                } else {
+                                    ""
+                                } + " Kalau ini sisa lama yang " +
+                                "tidak dibutuhkan, pakai " +
+                                "Bersihkan hasil lama saja.",
+                            confirmLabel = "Ya, jalankan ulang",
+                            isDestructive = true,
+                            onDismiss = { showRerunDialog = false },
+                            onConfirm = {
+                                showRerunDialog = false
+                                onRunBossCourierRerun()
+                            }
+                        )
+                    }
+                    if (showSendSummaryDialog) {
+                        ConfirmActionDialog(
+                            title = "Kirim ringkasan tersimpan?",
+                            message = "$bossStashedSummaryCount hasil " +
+                                "pekerja lama akan dikirim ke " +
+                                "Gemini sebagai ringkasan" +
+                                if (bossPendingTaskCount > 0) {
+                                    ", bersama menjalankan " +
+                                        "$bossPendingTaskCount tugas " +
+                                        "antrean"
+                                } else {
+                                    ""
+                                } + ". Gemini " +
+                                "bisa membalas REVISI dan membuat " +
+                                "tugas baru. Kalau sudah tidak " +
+                                "relevan, bersihkan saja tanpa " +
+                                "mengirim.",
+                            confirmLabel = "Ya, kirim ringkasan",
+                            isDestructive = false,
+                            onDismiss = {
+                                showSendSummaryDialog = false
+                            },
+                            onConfirm = {
+                                showSendSummaryDialog = false
+                                onRunBossCourier()
+                            }
+                        )
+                    }
+                    if (showClearCompletedDialog) {
+                        ConfirmActionDialog(
+                            title = "Bersihkan hasil lama?",
+                            message = "$bossCompletedTaskCount tugas " +
+                                "selesai akan dihapus dari daftar " +
+                                "sisa TANPA dijalankan ulang, jadi " +
+                                "tidak memakai token. Antrean yang " +
+                                "belum jalan tidak ikut terhapus.",
+                            confirmLabel = "Bersihkan",
+                            isDestructive = true,
+                            onDismiss = {
+                                showClearCompletedDialog = false
+                            },
+                            onConfirm = {
+                                showClearCompletedDialog = false
+                                onClearBossCompletedTasks()
+                            }
+                        )
+                    }
+                    if (showClearStashDialog) {
+                        ConfirmActionDialog(
+                            title = "Bersihkan ringkasan tersimpan?",
+                            message = "$bossStashedSummaryCount hasil " +
+                                "tersimpan akan dihapus TANPA " +
+                                "dikirim ke Gemini. Hasil pekerja " +
+                                "di chat mereka tetap ada.",
+                            confirmLabel = "Bersihkan",
+                            isDestructive = true,
+                            onDismiss = {
+                                showClearStashDialog = false
+                            },
+                            onConfirm = {
+                                showClearStashDialog = false
+                                onClearStashedSummary()
                             }
                         )
                     }
@@ -1995,6 +2190,45 @@ private fun CourierMonitorPanel(
                 ),
                 color = MuseColors.Ink
             )
+            // 1.3.7-bos honest stage progress (milestones only).
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Progres tahap: " +
+                        "${state.progressPercent}%",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    color = MuseColors.Ink
+                )
+                Text(
+                    text = state.progressLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MuseColors.TextSecondary,
+                    maxLines = 1
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MuseColors.SurfaceWhite)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(
+                            state.progressPercent
+                                .coerceIn(0, 100) / 100f
+                        )
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MuseColors.TealInk)
+                )
+            }
             if (state.message.isNotBlank()) {
                 Text(
                     text = state.message,
@@ -2127,10 +2361,13 @@ private fun CourierMonitorPanel(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = if (state.tasks.isEmpty()) {
-                                "Batalkan pengiriman"
-                            } else {
-                                "Batalkan kurir"
+                            text = when {
+                                state.stage ==
+                                    CourierStage.WAITING_BOSS_REPLY ->
+                                    "Berhenti memantau"
+                                state.tasks.isEmpty() ->
+                                    "Batalkan pengiriman"
+                                else -> "Batalkan kurir"
                             },
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = FontWeight.ExtraBold
@@ -2170,23 +2407,31 @@ private fun CourierMonitorPanel(
 
     if (showCancelDialog) {
         ConfirmActionDialog(
-            title = if (state.tasks.isEmpty()) {
-                "Batalkan pengiriman?"
-            } else {
-                "Batalkan kurir?"
+            title = when {
+                state.stage == CourierStage.WAITING_BOSS_REPLY ->
+                    "Berhenti memantau balasan?"
+                state.tasks.isEmpty() -> "Batalkan pengiriman?"
+                else -> "Batalkan kurir?"
             },
-            message = if (state.tasks.isEmpty()) {
-                "Perintah ke Gemini dibatalkan di titik aman berikutnya. " +
-                    "Bila sudah terkirim, panel akan menyatakannya."
-            } else {
+            message = when {
+                state.stage == CourierStage.WAITING_BOSS_REPLY ->
+                    "Perintah/ringkasan sudah terkirim; yang " +
+                        "dihentikan hanya pemantauan balasannya. " +
+                        "Antrean tetap bisa muncul saat profil " +
+                        "Bos dibuka."
+                state.tasks.isEmpty() ->
+                    "Perintah ke Gemini dibatalkan di titik aman berikutnya. " +
+                        "Bila sudah terkirim, panel akan menyatakannya."
+                else ->
                 "Tugas yang belum selesai tetap tersimpan di antrean. " +
                     "Hasil yang sudah selesai akan dikirim ke Gemini dulu " +
                     "supaya tidak diulang."
             },
-            confirmLabel = if (state.tasks.isEmpty()) {
-                "Batalkan pengiriman"
-            } else {
-                "Batalkan kurir"
+            confirmLabel = when {
+                state.stage == CourierStage.WAITING_BOSS_REPLY ->
+                    "Berhenti memantau"
+                state.tasks.isEmpty() -> "Batalkan pengiriman"
+                else -> "Batalkan kurir"
             },
             isDestructive = true,
             onDismiss = { showCancelDialog = false },

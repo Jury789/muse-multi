@@ -1134,7 +1134,7 @@ class MuseWebViewManager {
         // be stable across two polls, so a missed stop button alone
         // cannot mark a half-written reply as finished.
         private val GEMINI_IS_GENERATING_JS =
-            "(function(){if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com'))return false;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
+            "(function(){if(!(location.hostname==='gemini.google.com'||location.hostname.slice(-18)==='.gemini.google.com'))return null;return !!document.querySelector('button[aria-label*=\"Stop\" i], button[aria-label*=\"Berhenti\" i], button[aria-label*=\"Hentikan\" i]');})()"
 
         /**
          * Tahap 1 — Gemini reply observer. Mirrors the Muse extended

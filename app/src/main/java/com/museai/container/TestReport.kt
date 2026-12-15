@@ -248,7 +248,11 @@ object TestReport {
         // summary (profile, site, offered actions only — never
         // the card body, which can quote chat content).
         workStatusLines: List<String> = emptyList(),
-        approvalLines: List<String> = emptyList()
+        approvalLines: List<String> = emptyList(),
+        // 1.3.7-bos: structured courier event log (stage codes
+        // + app-generated wording only, never chat content).
+        courierLogLines: List<String> = emptyList(),
+        progressPercent: Int? = null
     ): String = buildString {
         appendLine("Laporan Tes Muse Multi")
         appendLine("Versi: $versionName")
@@ -290,6 +294,16 @@ object TestReport {
             )
         }
         appendLine("Error terakhir: ${lastError?.ifBlank { "-" } ?: "-"}")
+        if (progressPercent != null) {
+            appendLine("Progres tahap: $progressPercent%")
+        }
+        appendLine()
+        appendLine("Log kurir terakhir:")
+        if (courierLogLines.isEmpty()) {
+            appendLine("- (belum ada log kurir)")
+        } else {
+            courierLogLines.forEach { appendLine("- $it") }
+        }
         appendLine()
         appendLine("Link hasil terekstrak (host+path, query disembunyikan):")
         if (resultLinks.isEmpty()) {
